@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -e
+DIFF_CONTENT=$(git diff --cached -U0 -- . ':(exclude).githooks/pre-commit' ':(exclude)assets/*')
+SECRET_REGEX='(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|AKIA[0-9A-Z]{16}|hf_[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC|PRIVATE) KEY)'
+PATH_LEAK_REGEX='(/mnt/[a-z]/Users/[^/]+|C:\\\\Users\\\\[^\\<]+|/home/(bjirlah|Adam|adam))'
+if printf '%s\n' "$DIFF_CONTENT" | grep -E '^\+' | grep -Ev '^\+\+\+' | grep -qE "$SECRET_REGEX"; then
+    echo "[SECURITY BLOCK] Terdeteksi pola Token/API Key!"; exit 1
+fi
+if printf '%s\n' "$DIFF_CONTENT" | grep -E '^\+' | grep -Ev '^\+\+\+' | grep -qE "$PATH_LEAK_REGEX"; then
+    echo "[SECURITY BLOCK] Terdeteksi hardcoded local user path!"; exit 1
+fi

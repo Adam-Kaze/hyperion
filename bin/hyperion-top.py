@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+import base64
+import os
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+BDR = "\033[38;2;48;54;61m"
+DIM = "\033[38;2;110;118;129m"
+SLV = "\033[38;2;177;186;196m"
+WHT = "\033[38;2;240;246;252m"
+BLU = "\033[38;2;108;182;255m"
+GRN = "\033[38;2;86;211;100m"
+AMB = "\033[38;2;227;179;65m"
+RED = "\033[38;2;248;81;73m"
+RST = "\033[0m"
+
+GRAD = [
+    "\033[38;2;248;250;252m",
+    "\033[38;2;226;232;240m",
+    "\033[38;2;203;213;225m",
+    "\033[38;2;148;163;184m",
+    "\033[38;2;100;116;139m",
+    "\033[38;2;71;85;105m",
+]
+
+LOGO_LINES = [
+    "██╗  ██╗██╗   ██╗██████╗ ███████╗██████╗ ██╗ ██████╗ ███╗   ██╗",
+    "██║  ██║╚██╗ ██╔╝██╔══██╗██╔════╝██╔══██╗██║██╔═══██╗████╗  ██║",
+    "███████║ ╚████╔╝ ██████╔╝█████╗  ██████╔╝██║██║   ██║██╔██╗ ██║",
+    "██╔══██║  ╚██╔╝  ██╔═══╝ ██╔══╝  ██╔══██╗██║██║   ██║██║╚██╗██║",
+    "██║  ██║   ██║   ██║     ███████╗██║  ██║██║╚██████╔╝██║ ╚████║",
+    "╚═╝  ╚═╝   ╚═╝   ╚═╝     ╚══════╝╚═╝  ╚═╝╚═╝ ╚═════╝ ╚═╝  ╚═══╝",
+]
+
+# Pure UDP DNS query for one.one.one.one (0 TCP TIME_WAIT footprint)
+DNS_UDP_QUERY = (
+    b"\x13\x37\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+    b"\x03one\x03one\x03one\x03one\x00\x00\x01\x00\x01"
+)
+
+IS_WSL = "microsoft" in os.uname().release.lower()
+
+PS_SCRIPT = r"""
+$ProgressPreference = 'SilentlyContinue'
+while ($true) {
+  try {
+    $cpuObj = Get-CimInstance Win32_PerfFormattedData_Counters_ProcessorInformation -Filter "Name='_Total'" -ErrorAction SilentlyContinue
+    if ($cpuObj -and $null -ne $cpuObj.PercentProcessorUtility) {
+      $cpu = [double]$cpuObj.PercentProcessorUtility
+    } else {
+      $cpuObj2 = Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -ErrorAction SilentlyContinue
+      $cpu = if ($cpuObj2) { [double]$cpuObj2.PercentProcessorTime } else { 0.0 }
+    }
+    if ($cpu -gt 100) { $cpu = 100.0 }
+    if ($cpu -lt 0) { $cpu = 0.0 }
+
+    $os = Get-CimInstance Win32_OperatingSystem
+    $tot = [double]$os.TotalVisibleMemorySize
+    $free = [double]$os.FreePhysicalMemory
+    $used = [math]::Max(0.0, $tot - $free)
+
+    $nics = Get-CimInstance Win32_PerfFormattedData_Tcpip_NetworkInterface | Where-Object {
+      $_.Name -notmatch 'Loopback|vEthernet|isatap|Teredo|Virtual'
+    }
+    $rx = 0.0; $tx = 0.0
+    foreach ($n in $nics) {
+      $rx += [double]$n.BytesReceivedPersec
+      $tx += [double]$n.BytesSentPersec
+    }
+
+    $line = [string]::Format(
+      [System.Globalization.CultureInfo]::InvariantCulture,
+      "{0:F1}|{1:F0}|{2:F0}|{3:F0}|{4:F0}",
+      $cpu, $used, $tot, $rx, $tx
+    )
+    [Console]::WriteLine($line)
+  } catch {}
+  Start-Sleep -Seconds 2
+}
+"""
+
+
+def vlen(s):
+    return len(ANSI_RE.sub("", s))
+
+
+def fit_cell(s, width):
+    vl = vlen(s)
+    if vl <= width:
+        return s + (" " * (width - vl))
+    plain = ANSI_RE.sub("", s)
+    if width <= 1:
+        return plain[:width]
+    return f"{SLV}{plain[:width - 1]}…{RST}"
+
+
+def div_seg(width, title):
+    if width >= len(title) + 4:
+        return f"{BDR}─ {SLV}{title}{BDR} {'─' * (width - len(title) - 3)}{RST}"
+    return f"{BDR}{'─' * max(0, width)}{RST}"
+
+
+def fmt_speed(bps):
+    if bps >= 1048576:
+        return f"{bps / 1048576:.1f} MB/s"
+    return f"{bps / 1024:.1f} KB/s"
+
+
+class WindowsHostMonitor:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.ready = False
+        self.data = {
+            "cpu": 0.0,
+            "mem_used_kb": 0.0,
+            "mem_tot_kb": 1.0,
+            "rx": 0.0,
+            "tx": 0.0,
+        }
+        self.proc = None
+
+    def start(self):
+        ps_bin = shutil.which("powershell.exe") or "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+        if not os.path.exists(ps_bin):
+            return
+        encoded = base64.b64encode(PS_SCRIPT.encode("utf-16le")).decode("ascii")
+        try:
+            self.proc = subprocess.Popen(
+                [ps_bin, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+            threading.Thread(target=self._reader, daemon=True).start()
+        except Exception:
+            self.proc = None
+
+    def _reader(self):
+        if not self.proc or not self.proc.stdout:
+            return
+        for raw in self.proc.stdout:
+            parts = raw.strip().split("|")
+            if len(parts) != 5:
+                continue
+            try:
+                vals = [float(p.replace(",", ".")) for p in parts]
+                with self.lock:
+                    self.data["cpu"] = max(0.0, min(100.0, vals[0]))
+                    self.data["mem_used_kb"] = vals[1]
+                    self.data["mem_tot_kb"] = max(1.0, vals[2])
+                    self.data["rx"] = max(0.0, vals[3])
+                    self.data["tx"] = max(0.0, vals[4])
+                    self.ready = True
+            except Exception:
+                continue
+
+    def snapshot(self):
+        with self.lock:
+            return self.ready, dict(self.data)
+
+    def stop(self):
+        if self.proc:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=1)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+
+
+def read_active_ports():
+    """Read listening TCP ports from /proc, ignoring internal stub port 53."""
+    ports = set()
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path) as f:
+                next(f, None)
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 4 and parts[3] == "0A":
+                        p = int(parts[1].split(":")[1], 16)
+                        if p != 53:
+                            ports.add(p)
+        except Exception:
+            continue
+    return sorted(ports)
+
+
+class NetHealthMonitor:
+    """Zero-TIME_WAIT background monitor for IP/VPN, WAN/DNS, and Ollama."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.stop_evt = threading.Event()
+        self.state = {
+            "lan_ip": "127.0.0.1",
+            "vpn_iface": "",
+            "vpn_ip": "",
+            "wan_ok": True,
+            "dns_ok": True,
+            "rtt_ms": 0,
+            "ollama_up": False,
+        }
+
+    def start(self):
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def stop(self):
+        self.stop_evt.set()
+
+    def _check_once(self):
+        lan_ip = "127.0.0.1"
+        try:
+            out = subprocess.check_output(["hostname", "-I"], stderr=subprocess.DEVNULL, text=True).strip()
+            if out:
+                lan_ip = out.split()[0]
+        except Exception:
+            pass
+
+        vpn_iface, vpn_ip = "", ""
+        try:
+            for iface in sorted(os.listdir("/sys/class/net")):
+                if re.match(r"^(tun|tap|wg|tailscale|ppp)", iface):
+                    out = subprocess.check_output(
+                        ["ip", "-4", "addr", "show", iface],
+                        stderr=subprocess.DEVNULL, text=True
+                    )
+                    m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out)
+                    if m:
+                        vpn_iface, vpn_ip = iface, m.group(1)
+                        break
+        except Exception:
+            pass
+
+        wan_ok, rtt_ms = False, 0
+        try:
+            u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            u.settimeout(1.2)
+            t0 = time.monotonic()
+            u.sendto(DNS_UDP_QUERY, ("1.1.1.1", 53))
+            u.recvfrom(512)
+            rtt_ms = max(1, int((time.monotonic() - t0) * 1000))
+            u.close()
+            wan_ok = True
+        except Exception:
+            wan_ok = False
+
+        dns_ok, dns_ms = False, 0
+        try:
+            t1 = time.monotonic()
+            socket.getaddrinfo("cloudflare.com", 443, socket.AF_INET)
+            dns_ms = max(1, int((time.monotonic() - t1) * 1000))
+            dns_ok = True
+        except Exception:
+            dns_ok = False
+
+        if not wan_ok and dns_ok:
+            wan_ok = True
+            rtt_ms = dns_ms
+
+        ollama_up = 11434 in read_active_ports()
+        if not ollama_up and IS_WSL:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(0.15)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                s.connect(("127.0.0.1", 11434))
+                s.close()
+                ollama_up = True
+            except Exception:
+                ollama_up = False
+
+        with self.lock:
+            self.state.update({
+                "lan_ip": lan_ip,
+                "vpn_iface": vpn_iface,
+                "vpn_ip": vpn_ip,
+                "wan_ok": wan_ok,
+                "dns_ok": dns_ok,
+                "rtt_ms": rtt_ms,
+                "ollama_up": ollama_up,
+            })
+
+    def _loop(self):
+        while not self.stop_evt.is_set():
+            self._check_once()
+            self.stop_evt.wait(6.0)
+
+    def snapshot(self):
+        with self.lock:
+            return dict(self.state)
+
+
+def read_linux_cpu():
+    try:
+        with open("/proc/stat") as f:
+            p = list(map(int, f.readline().split()[1:]))
+        return sum(p), p[3] + (p[4] if len(p) > 4 else 0)
+    except Exception:
+        return 1, 1
+
+
+def read_linux_mem():
+    info = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            k, v = line.split(":", 1)
+            info[k] = int(v.strip().split()[0])
+    tot = max(1, info.get("MemTotal", 1))
+    avail = info.get("MemAvailable", info.get("MemFree", 0))
+    return max(0, tot - avail), tot
+
+
+def read_linux_net():
+    rx = tx = 0
+    try:
+        with open("/proc/net/dev") as f:
+            for line in f.readlines()[2:]:
+                if ":" not in line:
+                    continue
+                iface, data = line.split(":", 1)
+                if iface.strip() == "lo":
+                    continue
+                cols = data.split()
+                rx += int(cols[0])
+                tx += int(cols[8])
+    except Exception:
+        pass
+    return rx, tx
+
+
+def read_primary_disk():
+    target = "/mnt/c" if (IS_WSL and os.path.exists("/mnt/c")) else "/"
+    label = "C:" if target == "/mnt/c" else "/"
+    st = os.statvfs(target)
+    tot = (st.f_blocks * st.f_frsize) / (1024**3)
+    used = max(0, (st.f_blocks - st.f_bfree) * st.f_frsize) / (1024**3)
+    pct = (used * 100.0 / tot) if tot else 0.0
+    return label, used, tot, pct
+
+
+def main():
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    wakeup = threading.Event()
+    signal.signal(signal.SIGWINCH, lambda *_: wakeup.set())
+
+    def handle_exit(*_):
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, handle_exit)
+    signal.signal(signal.SIGHUP, handle_exit)
+
+    host_mon = WindowsHostMonitor() if IS_WSL else None
+    if host_mon:
+        host_mon.start()
+    net_mon = NetHealthMonitor()
+    net_mon.start()
+
+    sys.stdout.write("\033[?25l\033[2J")
+    sys.stdout.flush()
+
+    user = os.environ.get("USER", "Kyle").upper()
+    host = socket.gethostname().upper()
+    prev_tot, prev_idl = read_linux_cpu()
+    prev_rx, prev_tx = read_linux_net()
+    prev_t = time.time()
+
+    try:
+        while True:
+            cols, term_rows = shutil.get_terminal_size((150, 15))
+            now = time.time()
+            dt = max(0.1, now - prev_t)
+
+            tot, idl = read_linux_cpu()
+            d_tot, d_idl = tot - prev_tot, idl - prev_idl
+            lin_cpu = max(0.0, min(100.0, 100.0 * (d_tot - d_idl) / d_tot)) if d_tot > 0 else 0.0
+            prev_tot, prev_idl = tot, idl
+
+            rx_b, tx_b = read_linux_net()
+            lin_rx = max(0.0, (rx_b - prev_rx) / dt)
+            lin_tx = max(0.0, (tx_b - prev_tx) / dt)
+            prev_rx, prev_tx, prev_t = rx_b, tx_b, now
+
+            if host_mon:
+                ready, hdata = host_mon.snapshot()
+            else:
+                ready, hdata = False, {}
+
+            if ready:
+                cpu_pct = hdata["cpu"]
+                mem_u_g = hdata["mem_used_kb"] / 1048576.0
+                mem_t_g = hdata["mem_tot_kb"] / 1048576.0
+                mem_pct = (hdata["mem_used_kb"] * 100.0) / hdata["mem_tot_kb"]
+                rx_rate, tx_rate = hdata["rx"], hdata["tx"]
+                sync_dot = f"{GRN}●{RST}"
+            else:
+                wsl_u, wsl_t = read_linux_mem()
+                cpu_pct = lin_cpu
+                mem_u_g = wsl_u / 1048576.0
+                mem_t_g = wsl_t / 1048576.0
+                mem_pct = (wsl_u * 100.0) / wsl_t
+                rx_rate, tx_rate = lin_rx, lin_tx
+                sync_dot = f"{AMB}○{RST}" if IS_WSL else f"{GRN}●{RST}"
+
+            nstate = net_mon.snapshot()
+            dsk_lbl, dsk_u, dsk_t, dsk_pct = read_primary_disk()
+            user_ports = [p for p in read_active_ports() if p != 11434]
+
+            iw = max(70, cols - 2)
+            cw = iw - 3
+            c1 = cw // 4
+            c2 = cw // 4
+            c3 = cw // 4
+            c4 = cw - c1 - c2 - c3
+
+            cpu_c = RED if cpu_pct >= 80 else (AMB if cpu_pct >= 50 else WHT)
+            mem_c = RED if mem_pct >= 85 else (AMB if mem_pct >= 65 else WHT)
+            dsk_c = RED if dsk_pct >= 90 else (AMB if dsk_pct >= 80 else SLV)
+            rx_c = GRN if rx_rate >= 1024 else SLV
+            tx_c = AMB if tx_rate >= 1024 else SLV
+
+            # Column 1: NETWORK
+            if nstate["vpn_ip"]:
+                col1_r1 = f"  {DIM}VPN {RST} {GRN}● {nstate['vpn_ip']} ({nstate['vpn_iface']}){RST}"
+            else:
+                col1_r1 = f"  {DIM}NET {RST} {BLU}{nstate['lan_ip']}{RST}"
+
+            if not nstate["wan_ok"]:
+                col1_r2 = f"  {DIM}LINK{RST} {RED}OFFLINE{RST}"
+            elif not nstate["dns_ok"]:
+                col1_r2 = f"  {DIM}LINK{RST} {RED}DNS FAIL{RST}"
+            else:
+                col1_r2 = f"  {DIM}LINK{RST} {GRN}ONLINE{RST} {DIM}· {nstate['rtt_ms']}ms{RST}"
+
+            # Column 2: TRAFFIC
+            col2_r1 = f"  {DIM}DOWN{RST} {BLU}↓{RST} {rx_c}{fmt_speed(rx_rate)}{RST}"
+            col2_r2 = f"  {DIM}UP  {RST} {DIM}↑{RST} {tx_c}{fmt_speed(tx_rate)}{RST}"
+
+            # Column 3: COMPUTE
+            col3_r1 = f"  {DIM}CPU {RST} {cpu_c}{cpu_pct:.1f}%{RST}"
+            col3_r2 = f"  {DIM}MEM {RST} {mem_c}{mem_u_g:.1f} / {mem_t_g:.1f}G{RST} {DIM}({mem_pct:.0f}%){RST}"
+
+            # Column 4: STORAGE & AI
+            col4_r1 = f"  {DIM}DISK{RST} {dsk_c}{dsk_lbl} {dsk_u:.0f} / {dsk_t:.0f}G{RST} {DIM}({dsk_pct:.0f}%){RST}"
+            oll_str = f"{GRN}OLLAMA:READY{RST}" if nstate["ollama_up"] else f"{DIM}OLLAMA:OFF{RST}"
+            if user_ports:
+                p_str = " ".join(f":{p}" for p in user_ports[:2])
+                col4_r2 = f"  {DIM}AI  {RST} {oll_str} {DIM}·{RST} {GRN}{p_str}{RST}"
+            else:
+                col4_r2 = f"  {DIM}AI  {RST} {oll_str}"
+
+            # Slogan Centered under HYPERION
+            sub_raw = os.environ.get("HYPERION_SUBTITLE", "SOVEREIGN OFF-GRID MAINFRAME · K'ZE SECURITY LAB")
+            slogan_wide = " ".join(sub_raw)
+            slogan_med = sub_raw
+            slogan_short = os.environ.get("HYPERION_LAB_NAME", "K'ZE SECURITY LAB")
+
+            if len(slogan_wide) <= iw - 4:
+                slogan = slogan_wide
+            elif len(slogan_med) <= iw - 4:
+                slogan = slogan_med
+            else:
+                slogan = slogan_short
+
+            out_rows = []
+
+            # Row 1: Top Border
+            l_hdr = f" {WHT}{os.environ.get("HYPERION_TITLE", "HYPERION // WORKSTATION")}{RST} "
+            r_hdr = f" {DIM}{user}@{host} · {time.strftime('%Y-%m-%d %H:%M:%S %Z')}{RST}  {sync_dot} "
+            mid1 = iw - vlen(l_hdr) - vlen(r_hdr) - 2
+            if mid1 < 0:
+                r_hdr = f" {WHT}{time.strftime('%H:%M:%S')}{RST} {sync_dot} "
+                mid1 = max(0, iw - vlen(l_hdr) - vlen(r_hdr) - 2)
+            out_rows.append(f"{BDR}┌─{RST}{l_hdr}{BDR}{'─' * mid1}{RST}{r_hdr}{BDR}─┐{RST}")
+
+            # Row 2: 1 Blank Space Line ABOVE HYPERION
+            out_rows.append(f"{BDR}│{RST}{' ' * iw}{BDR}│{RST}")
+
+            # Rows 3-8: Centered 6-line Metallic Wordmark HYPERION
+            for idx, line in enumerate(LOGO_LINES):
+                if len(line) > iw:
+                    shown = line[:iw]
+                    pl = pr = 0
+                else:
+                    shown = line
+                    pl = (iw - len(shown)) // 2
+                    pr = iw - len(shown) - pl
+                out_rows.append(f"{BDR}│{RST}{' ' * pl}{GRAD[idx]}{shown}{RST}{' ' * pr}{BDR}│{RST}")
+
+            # Row 8: 1 Blank Space Line ABOVE Slogan
+            out_rows.append(f"{BDR}│{RST}{' ' * iw}{BDR}│{RST}")
+
+            # Row 9: Centered Hyperion Slogan
+            pl = max(0, (iw - len(slogan)) // 2)
+            pr = max(0, iw - len(slogan) - pl)
+            out_rows.append(f"{BDR}│{RST}{' ' * pl}{DIM}{slogan}{RST}{' ' * pr}{BDR}│{RST}")
+
+            # Row 10: 1 Blank Space Line BELOW Slogan
+            out_rows.append(f"{BDR}│{RST}{' ' * iw}{BDR}│{RST}")
+
+            # Row 11: Labeled 4-Column Divider
+            out_rows.append(
+                f"{BDR}├{RST}{div_seg(c1, 'NETWORK')}"
+                f"{BDR}┬{RST}{div_seg(c2, 'TRAFFIC')}"
+                f"{BDR}┬{RST}{div_seg(c3, 'COMPUTE')}"
+                f"{BDR}┬{RST}{div_seg(c4, 'STORAGE & AI')}{BDR}┤{RST}"
+            )
+
+            # Rows 12-13: Clean 2-Row Diagnostic Grid
+            out_rows.append(
+                f"{BDR}│{RST}{fit_cell(col1_r1, c1)}"
+                f"{BDR}│{RST}{fit_cell(col2_r1, c2)}"
+                f"{BDR}│{RST}{fit_cell(col3_r1, c3)}"
+                f"{BDR}│{RST}{fit_cell(col4_r1, c4)}{BDR}│{RST}"
+            )
+            out_rows.append(
+                f"{BDR}│{RST}{fit_cell(col1_r2, c1)}"
+                f"{BDR}│{RST}{fit_cell(col2_r2, c2)}"
+                f"{BDR}│{RST}{fit_cell(col3_r2, c3)}"
+                f"{BDR}│{RST}{fit_cell(col4_r2, c4)}{BDR}│{RST}"
+            )
+
+            # Row 14: Clean Bottom Border
+            out_rows.append(f"{BDR}└{'─' * c1}┴{'─' * c2}┴{'─' * c3}┴{'─' * c4}┘{RST}")
+
+            sys.stdout.write("\033[H" + "\n".join(out_rows[:term_rows]))
+            sys.stdout.flush()
+
+            wakeup.wait(1.0)
+            wakeup.clear()
+    finally:
+        net_mon.stop()
+        if host_mon:
+            host_mon.stop()
+        sys.stdout.write("\033[?25h" + RST)
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

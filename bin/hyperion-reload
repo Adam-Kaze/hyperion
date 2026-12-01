@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+if [ -z "$TMUX" ]; then
+    echo "Bukan di dalam sesi tmux Hyperion."
+    exit 1
+fi
+HUD_PANE=$(tmux list-panes -F '#{pane_id} #{@is_hud}' | awk '$2=="1"{print $1; exit}')
+if [ -n "$HUD_PANE" ]; then
+    tmux respawn-pane -k -t "$HUD_PANE" "python3 $HOME/.local/bin/hyperion-top.py"
+fi

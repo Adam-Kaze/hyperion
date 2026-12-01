@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+bin/hyperion-reload text eol=lf
+.githooks/pre-commit text eol=lf
+*.jpg binary
+*.png binary

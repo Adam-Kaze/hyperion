@@ -1,0 +1,71 @@
+add_newline = true
+
+format = """
+[┌─](bold #30363D) $username$hostname [·](#484F58) ${env_var.HYPERION_DIR}$git_branch$git_status$python$golang $fill $status$cmd_duration$time
+[└─](bold #30363D)$character"""
+
+[fill]
+symbol = "─"
+style = "#21262D"
+
+[username]
+show_always = true
+style_user = "bold #F0F6FC"
+format = "[$user]($style)"
+
+[hostname]
+ssh_only = false
+style = "#8B949E"
+format = "[@$hostname]($style)"
+
+[directory]
+disabled = true
+style = "bold #6CB6FF"
+truncation_length = 2
+truncation_symbol = "/"
+truncate_to_repo = false
+format = "[$path]($style)"
+
+[git_branch]
+symbol = "git:"
+style = "#B392F0"
+format = " [($symbol$branch)]($style)"
+
+[git_status]
+style = "#E3B341"
+format = " [$all_status$ahead_behind]($style)"
+
+[python]
+symbol = "py:"
+style = "#56D364"
+format = " [\\[$symbol$virtualenv\\]]($style)"
+
+[golang]
+symbol = "go:"
+style = "#76E3EA"
+format = " [\\[$symbol$version\\]]($style)"
+
+[status]
+disabled = false
+style = "bold #F85149"
+format = "[exit:$status]($style) "
+
+[cmd_duration]
+min_time = 1500
+style = "#E3B341"
+format = "[$duration]($style) "
+
+[time]
+disabled = false
+time_format = "%H:%M:%S"
+style = "#6E7681"
+format = "[$time]($style)"
+
+[character]
+success_symbol = "[❯](bold #56D364) "
+error_symbol = "[❯](bold #F85149) "
+
+[env_var.HYPERION_DIR]
+variable = "HYPERION_DIR"
+style = "bold #6CB6FF"
+format = "[$env_value]($style)"
