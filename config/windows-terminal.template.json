@@ -1,0 +1,67 @@
+{
+    "launchMode": "maximized",
+    "copyFormatting": "none",
+    "copyOnSelect": false,
+    "keybindings": [
+        {
+            "id": "Terminal.CopyToClipboard",
+            "keys": "ctrl+c"
+        },
+        {
+            "id": "Terminal.PasteFromClipboard",
+            "keys": "ctrl+v"
+        },
+        {
+            "id": "Terminal.FindText",
+            "keys": "ctrl+shift+f"
+        },
+        {
+            "id": "Terminal.DuplicatePaneAuto",
+            "keys": "alt+shift+d"
+        }
+    ],
+    "profiles": {
+        "defaults": {
+            "backgroundImage": "C:\\Users\\<YOUR_WINDOWS_USER>\\Pictures\\Wallpaper\\Hyperion-BG.jpg",
+            "backgroundImageAlignment": "center",
+            "backgroundImageOpacity": 0.28,
+            "backgroundImageStretchMode": "uniformToFill",
+            "colorScheme": "Hyperion Carbon",
+            "cursorShape": "bar",
+            "font": {
+                "face": "JetBrainsMonoNL Nerd Font Mono",
+                "size": 10.5
+            },
+            "historySize": 9001,
+            "opacity": 100,
+            "padding": "12, 12, 12, 12",
+            "scrollbarState": "hidden",
+            "useAcrylic": false
+        }
+    },
+    "schemes": [
+        {
+            "name": "Hyperion Carbon",
+            "background": "#0B0D11",
+            "foreground": "#C9D1D9",
+            "cursorColor": "#E6EDF3",
+            "selectionBackground": "#21262D",
+            "black": "#161B22",
+            "red": "#F85149",
+            "green": "#3FB950",
+            "yellow": "#D29922",
+            "blue": "#6CB6FF",
+            "purple": "#B392F0",
+            "cyan": "#39C5CF",
+            "white": "#B1BAC4",
+            "brightBlack": "#484F58",
+            "brightRed": "#FF7B72",
+            "brightGreen": "#56D364",
+            "brightYellow": "#E3B341",
+            "brightBlue": "#96D0FF",
+            "brightPurple": "#D2A8FF",
+            "brightCyan": "#76E3EA",
+            "brightWhite": "#F0F6FC"
+        }
+    ]
+}
