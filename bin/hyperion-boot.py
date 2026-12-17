@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
+import getpass
+import json
 import math
 import os
+import platform
 import random
 import re
 import shutil
@@ -9,6 +12,7 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.parse
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 SYNC_START = "\033[?2026h"
@@ -48,8 +52,61 @@ SCRAMBLE = "░▒▓0123456789ABCDEF"
 L_BITS = [0x40, 0x04, 0x02, 0x01]
 R_BITS = [0x80, 0x20, 0x10, 0x08]
 
-IS_WSL = "microsoft" in os.uname().release.lower()
+IS_WSL = (
+    bool(os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"))
+    or os.path.exists("/proc/sys/fs/binfmt_misc/WSLInterop")
+    or "microsoft" in platform.release().lower()
+)
 STDOUT = sys.stdout.buffer
+
+
+def get_wsl_label():
+    """Fast 0ms WSL generation label (prefers recorded install.meta, defaults to WSL 3)."""
+    meta_path = os.path.expanduser("~/.config/hyperion/install.meta")
+    if os.path.exists(meta_path):
+        try:
+            with open(meta_path, encoding="utf-8") as f:
+                lbl = json.load(f).get("wsl_label", "")
+            if lbl.startswith("WSL"):
+                return lbl
+        except Exception:
+            pass
+    if shutil.which("wslc.exe") or shutil.which("container.exe") or os.path.exists("/mnt/c/Windows/System32/wslc.exe"):
+        return "WSL 3"
+    rel = platform.release()
+    if not os.environ.get("WSL_INTEROP") and "Microsoft" in rel and "standard" not in rel.lower():
+        return "WSL 1"
+    return "WSL 3"
+
+
+def get_operator_name():
+    for candidate in (
+        os.environ.get("HYPERION_USER", "").strip(),
+        os.environ.get("USER", "").strip(),
+    ):
+        if candidate:
+            return candidate.upper()
+    try:
+        return getpass.getuser().upper()
+    except Exception:
+        return "USER"
+
+
+def parse_ollama_endpoint():
+    raw = os.environ.get("OLLAMA_HOST", "").strip()
+    if not raw:
+        return "127.0.0.1", 11434
+    if "://" not in raw:
+        raw = "http://" + raw
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        host = parsed.hostname or "127.0.0.1"
+        if host in ("0.0.0.0", "::", "*"):
+            host = "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 11434)
+        return host, port
+    except Exception:
+        return "127.0.0.1", 11434
 
 
 def ease_out_cubic(t):
@@ -108,21 +165,21 @@ def pad_vis(s, width):
 def get_os_info():
     name = "Linux"
     try:
-        with open("/etc/os-release") as f:
+        with open("/etc/os-release", encoding="utf-8") as f:
             for line in f:
                 if line.startswith("PRETTY_NAME="):
                     name = line.split("=", 1)[1].strip().strip('"')
                     break
     except Exception:
         pass
-    short = f"{name} (WSL2)" if (IS_WSL and "wsl" not in name.lower()) else name
+    short = f"{name} ({get_wsl_label()})" if (IS_WSL and "wsl" not in name.lower()) else name
     return short[:30]
 
 
 def get_cpu_info():
     model = "x86_64 Processor"
     try:
-        with open("/proc/cpuinfo") as f:
+        with open("/proc/cpuinfo", encoding="utf-8") as f:
             for line in f:
                 if line.startswith("model name"):
                     raw = line.split(":", 1)[1]
@@ -137,7 +194,7 @@ def get_cpu_info():
 
 def get_mem_gb():
     try:
-        with open("/proc/meminfo") as f:
+        with open("/proc/meminfo", encoding="utf-8") as f:
             for line in f:
                 if line.startswith("MemTotal:"):
                     return f"{int(line.split()[1]) / 1048576:.1f} GB"
@@ -169,9 +226,20 @@ def get_shell_stack():
 
 def get_ip():
     try:
-        out = subprocess.check_output(["hostname", "-I"], stderr=subprocess.DEVNULL, text=True).strip()
+        out = subprocess.check_output(
+            ["hostname", "-I"], stderr=subprocess.DEVNULL, text=True
+        ).strip()
         if out:
             return out.split()[0]
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["ip", "-4", "route", "get", "1.1.1.1"], stderr=subprocess.DEVNULL, text=True
+        )
+        m = re.search(r"\bsrc\s+(\d+\.\d+\.\d+\.\d+)", out)
+        if m:
+            return m.group(1)
     except Exception:
         pass
     return "127.0.0.1"
@@ -179,7 +247,7 @@ def get_ip():
 
 def get_dns():
     try:
-        with open("/etc/resolv.conf") as f:
+        with open("/etc/resolv.conf", encoding="utf-8") as f:
             for line in f:
                 s = line.strip()
                 if s.startswith("nameserver"):
@@ -197,7 +265,8 @@ def get_vpn_status():
             if re.match(r"^(tun|tap|wg|tailscale|ppp)", iface):
                 out = subprocess.check_output(
                     ["ip", "-4", "addr", "show", iface],
-                    stderr=subprocess.DEVNULL, text=True
+                    stderr=subprocess.DEVNULL,
+                    text=True,
                 )
                 m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out)
                 if m:
@@ -208,27 +277,32 @@ def get_vpn_status():
 
 
 def get_ollama_status():
-    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
-        if not os.path.exists(path):
-            continue
+    o_host, o_port = parse_ollama_endpoint()
+    is_local = o_host in ("127.0.0.1", "localhost", "::1")
+    tag = f":{o_port}" if is_local else f"{o_host}:{o_port}"
+
+    if is_local:
+        for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+            if not os.path.exists(path):
+                continue
+            try:
+                with open(path, encoding="utf-8", errors="ignore") as f:
+                    next(f, None)
+                    for line in f:
+                        parts = line.split()
+                        if len(parts) >= 4 and parts[3] == "0A":
+                            if int(parts[1].split(":")[1], 16) == o_port:
+                                return True, f"Ollama Ready ({tag})"
+            except Exception:
+                continue
+
+    if IS_WSL or not is_local:
         try:
-            with open(path) as f:
-                next(f, None)
-                for line in f:
-                    parts = line.split()
-                    if len(parts) >= 4 and parts[3] == "0A":
-                        if int(parts[1].split(":")[1], 16) == 11434:
-                            return True, "Ollama Ready (:11434)"
-        except Exception:
-            continue
-    if IS_WSL:
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(0.08)
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-            s.connect(("127.0.0.1", 11434))
-            s.close()
-            return True, "Ollama Ready (:11434)"
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(0.12)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                s.connect((o_host, o_port))
+                return True, f"Ollama Ready ({tag})"
         except Exception:
             pass
     return False, "Ollama Standby"
@@ -236,15 +310,26 @@ def get_ollama_status():
 
 def get_runtime_info():
     py_ver = f"Python {sys.version_info.major}.{sys.version_info.minor}"
+    has_docker = False
     if os.path.exists("/var/run/docker.sock"):
         try:
-            us = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            us.settimeout(0.08)
-            us.connect("/var/run/docker.sock")
-            us.close()
-            return f"{py_ver} · Docker Active"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as us:
+                us.settimeout(0.08)
+                us.connect("/var/run/docker.sock")
+                has_docker = True
         except Exception:
             pass
+    has_wslc = IS_WSL and bool(
+        shutil.which("wslc.exe")
+        or shutil.which("container.exe")
+        or os.path.exists("/mnt/c/Windows/System32/wslc.exe")
+    )
+    if has_docker and has_wslc:
+        return f"{py_ver} · Docker + wslc"
+    if has_wslc:
+        return f"{py_ver} · WSL 3 Containers"
+    if has_docker:
+        return f"{py_ver} · Docker Active"
     return f"{py_ver} · Local Env"
 
 
@@ -289,7 +374,7 @@ def build_resonance_wave(width, phase, energy=1.0):
 
 def render_viewport(content_lines, top_l, top_r, bot_l, bot_r, target_h=None, align="center"):
     cols, rows = shutil.get_terminal_size((150, 40))
-    fw = max(60, cols - 2)
+    fw = max(44, cols - 2)
     iw = fw - 2
     max_h = max(15, rows - 1)
     fh = max_h if target_h is None else max(4, min(max_h, target_h))
@@ -338,7 +423,7 @@ def render_viewport(content_lines, top_l, top_r, bot_l, bot_r, target_h=None, al
 
 
 def build_dual_col(left_items, right_items, revealed, panel_w):
-    col_w = max(28, (panel_w - 5) // 2)
+    col_w = max(24, (panel_w - 5) // 2)
     rows_out = [
         f"{pad_vis(f'{DIM}▸{RST} {SLV}SYSTEM & HARDWARE{RST}', col_w)}  {BDR}│{RST}  {pad_vis(f'{DIM}▸{RST} {SLV}NETWORK & RUNTIME{RST}', col_w)}",
         f"{BDR}{'─' * col_w}──┼──{'─' * col_w}{RST}",
@@ -350,6 +435,13 @@ def build_dual_col(left_items, right_items, revealed, panel_w):
     return rows_out
 
 
+def parse_boot_fps():
+    try:
+        return max(15, min(60, int(os.environ.get("HYPERION_BOOT_FPS", "60"))))
+    except Exception:
+        return 60
+
+
 def main():
     use_alt = bool(os.environ.get("TMUX"))
     if use_alt:
@@ -358,11 +450,10 @@ def main():
     STDOUT.flush()
     time.sleep(0.15)
 
-    # Real local environment probes (fast & portable across WSL2 / native Linux)
     os_name = get_os_info()
     cpu_name = get_cpu_info()
     ram_gb = get_mem_gb()
-    kernel = os.uname().release.split("-")[0]
+    kernel = platform.release().split("-")[0]
     disk_str = get_disk_info()
     shell_str = get_shell_stack()
     ip_addr = get_ip()
@@ -371,14 +462,14 @@ def main():
     oll_up, oll_txt = get_ollama_status()
     rt_txt = get_runtime_info()
 
-    user = os.environ.get("USER", "Kyle").upper()
+    user = get_operator_name()
     host = socket.gethostname().upper()
 
-    title_txt = os.environ.get("HYPERION_TITLE", "HYPERION // WORKSTATION")
+    title_txt = os.environ.get("HYPERION_TITLE", "HYPERION").strip() or "HYPERION"
+    sub_raw = os.environ.get("HYPERION_SUBTITLE", "SOVEREIGN OFF-GRID MAINFRAME").strip()
     top_l = f"{WHT}{title_txt}{RST}"
     top_r = f"{DIM}{user}@{host} · {time.strftime('%Y-%m-%d %H:%M %Z')}{RST}  {GRN}●{RST}"
-    lab_txt = os.environ.get("HYPERION_LAB_NAME", "K'ZE SECURITY LAB")
-    bot_l = f"{DIM}{lab_txt}{RST}"
+    bot_l = f"{DIM}{sub_raw}{RST}"
     bot_r = f"{DIM}[{SLV}Ctrl+C{DIM}] SKIP{RST}"
 
     left_checks = [
@@ -396,17 +487,14 @@ def main():
         fmt_check(True, "RUNTIME", f"{SLV}{rt_txt}{RST}"),
     ]
 
-    sub_raw = os.environ.get("HYPERION_SUBTITLE", "SOVEREIGN OFF-GRID MAINFRAME · K'ZE SECURITY LAB")
     slogan_wide = " ".join(sub_raw)
     slogan_med = sub_raw
 
-    clock = FrameClock(fps=max(15, min(60, int(os.environ.get("HYPERION_BOOT_FPS", "60")))))
+    clock = FrameClock(fps=parse_boot_fps())
     phase = 0.0
 
     try:
-        # ======================================================================
         # PHASE 1 (~0.67s @ 60fps): Horizon Beam + Eased Viewport Open
-        # ======================================================================
         for f in range(1, 21):
             cols, rows = shutil.get_terminal_size((150, 40))
             t = ease_out_cubic(f / 20.0)
@@ -428,33 +516,29 @@ def main():
             cur_h = max(4, int(round(4 + (max_h - 4) * t)))
             render_viewport(
                 [f"{DIM}INITIALIZING WORKSPACE...{RST}"],
-                top_l, top_r, bot_l, bot_r, target_h=cur_h, align="center"
+                top_l, top_r, bot_l, bot_r, target_h=cur_h, align="center",
             )
             clock.tick()
 
-        # ======================================================================
         # PHASE 2 (~1.00s @ 60fps): Environment & Hardware Verification + Wave
-        # ======================================================================
         for f in range(60):
             cols, _ = shutil.get_terminal_size((150, 40))
             rev = min(10, (f // 6) + 1)
-            panel_w = min(114, max(64, cols - 12))
+            panel_w = min(114, max(56, cols - 12))
             wave_w = min(92, max(24, panel_w - 8))
             dual = build_dual_col(left_checks, right_checks, rev, panel_w)
             wave = build_resonance_wave(wave_w, phase, energy=0.32 + (f / 60.0) * 0.63)
             render_viewport(
                 [f"{DIM}ENVIRONMENT INITIALIZATION{RST}", "", *dual, "", *wave],
-                top_l, top_r, bot_l, bot_r
+                top_l, top_r, bot_l, bot_r,
             )
             phase += 0.16
             clock.tick()
 
-        # ======================================================================
         # PHASE 3 (~1.23s @ 60fps): Optical Decode + Metallic Sheen Sweep
-        # ======================================================================
         for f in range(42):
             cols, _ = shutil.get_terminal_size((150, 40))
-            panel_w = min(114, max(64, cols - 12))
+            panel_w = min(114, max(56, cols - 12))
             wave_w = min(92, max(24, panel_w - 8))
             prog = ease_in_out_cubic(f / 41.0)
             rng = random.Random(100 + (f // 2))
@@ -481,7 +565,7 @@ def main():
 
         for f in range(32):
             cols, _ = shutil.get_terminal_size((150, 40))
-            panel_w = min(114, max(64, cols - 12))
+            panel_w = min(114, max(56, cols - 12))
             wave_w = min(92, max(24, panel_w - 8))
             g_pos = -10.0 + (f / 31.0) * 86.0
             glint_logo = []
@@ -506,14 +590,12 @@ def main():
             phase += 0.15
             clock.tick()
 
-        # ======================================================================
         # PHASE 4 (~1.07s @ 60fps): Slogan Reveal + Session Ready + Loading Bar
-        # ======================================================================
         solid_logo = [f"{GRAD[i]}{LOGO_LINES[i]}{RST}" for i in range(len(LOGO_LINES))]
         for f in range(64):
             cols, _ = shutil.get_terminal_size((150, 40))
-            iw = max(60, cols - 4)
-            panel_w = min(114, max(64, cols - 12))
+            iw = max(44, cols - 4)
+            panel_w = min(114, max(56, cols - 12))
             wave_w = min(92, max(24, panel_w - 8))
             raw_t = f / 63.0
             frac = ease_in_out_cubic(raw_t)
@@ -535,7 +617,7 @@ def main():
                 center_node = f"{GRN}◆ WORKSPACE READY ◆{RST}"
             status_bar = f"{WHT}SHELL{RST} {l_arm}  {center_node}  {r_arm} {BLU}TELEMETRY{RST}"
 
-            bar_w = min(84, max(36, panel_w - 20))
+            bar_w = min(84, max(32, panel_w - 20))
             filled = int(round(frac * bar_w))
             bar = f"{WHT}{'━' * filled}{TRK}{'─' * (bar_w - filled)}{RST}"
             st_tag = f"{GRN}READY{RST} " if pct == 100 else f"{SLV}{pct:3d}%  {RST}"
@@ -546,21 +628,19 @@ def main():
 
             render_viewport(
                 [*solid_logo, "", slogan_line, "", status_bar, "", *dual, "", *wave, "", prog_line],
-                top_l, top_r, bot_l, bot_r
+                top_l, top_r, bot_l, bot_r,
             )
             phase += 0.14
             clock.tick()
 
-        # ======================================================================
         # PHASE 5 (~0.63s @ 60fps): Crisp Hold + Seamless Morph to 15-Line HUD
-        # ======================================================================
         cols, rows = shutil.get_terminal_size((150, 40))
-        iw = max(60, cols - 4)
-        panel_w = min(114, max(64, cols - 12))
+        iw = max(44, cols - 4)
+        panel_w = min(114, max(56, cols - 12))
         wave_w = min(92, max(24, panel_w - 8))
         slogan_src = slogan_wide if len(slogan_wide) <= iw - 6 else slogan_med
         dual = build_dual_col(left_checks, right_checks, 10, panel_w)
-        bar_w = min(84, max(36, panel_w - 20))
+        bar_w = min(84, max(32, panel_w - 20))
         final_prog = f"{DIM}LOADING{RST}  {BDR}[{RST}{WHT}{'━' * bar_w}{RST}{BDR}]{RST}  {GRN}READY{RST} "
         final_lock = f"{WHT}SHELL{RST} {WHT}{'━' * 16}{RST}  {GRN}◆ WORKSPACE READY ◆{RST}  {BLU}{'━' * 16}{RST} {BLU}TELEMETRY{RST}"
 
@@ -568,7 +648,7 @@ def main():
             wave = build_resonance_wave(wave_w, phase, energy=0.35)
             render_viewport(
                 [*solid_logo, "", f"{SLV}{slogan_src}{RST}", "", final_lock, "", *dual, "", *wave, "", final_prog],
-                top_l, top_r, bot_l, bot_r
+                top_l, top_r, bot_l, bot_r,
             )
             phase += 0.10
             clock.tick()
@@ -580,7 +660,7 @@ def main():
             cur_h = max(15, int(round(start_h - (start_h - 15) * t)))
             render_viewport(
                 collapse_content, top_l, top_r, bot_l, f"{GRN}WORKSPACE READY{RST}",
-                target_h=cur_h, align="top"
+                target_h=cur_h, align="top",
             )
             clock.tick()
 

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import base64
+import getpass
 import os
+import platform
 import re
 import shutil
 import signal
@@ -10,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 BDR = "\033[38;2;48;54;61m"
@@ -17,6 +20,7 @@ DIM = "\033[38;2;110;118;129m"
 SLV = "\033[38;2;177;186;196m"
 WHT = "\033[38;2;240;246;252m"
 BLU = "\033[38;2;108;182;255m"
+CYN = "\033[38;2;57;197;207m"
 GRN = "\033[38;2;86;211;100m"
 AMB = "\033[38;2;227;179;65m"
 RED = "\033[38;2;248;81;73m"
@@ -46,7 +50,11 @@ DNS_UDP_QUERY = (
     b"\x03one\x03one\x03one\x03one\x00\x00\x01\x00\x01"
 )
 
-IS_WSL = "microsoft" in os.uname().release.lower()
+IS_WSL = (
+    bool(os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"))
+    or os.path.exists("/proc/sys/fs/binfmt_misc/WSLInterop")
+    or "microsoft" in platform.release().lower()
+)
 
 PS_SCRIPT = r"""
 $ProgressPreference = 'SilentlyContinue'
@@ -68,7 +76,7 @@ while ($true) {
     $used = [math]::Max(0.0, $tot - $free)
 
     $nics = Get-CimInstance Win32_PerfFormattedData_Tcpip_NetworkInterface | Where-Object {
-      $_.Name -notmatch 'Loopback|vEthernet|isatap|Teredo|Virtual'
+      $_.Name -notmatch 'Loopback|vEthernet|isatap|Teredo|Virtual|Hyper-V|WSL'
     }
     $rx = 0.0; $tx = 0.0
     foreach ($n in $nics) {
@@ -88,11 +96,43 @@ while ($true) {
 """
 
 
+def get_operator_name():
+    for candidate in (
+        os.environ.get("HYPERION_USER", "").strip(),
+        os.environ.get("USER", "").strip(),
+    ):
+        if candidate:
+            return candidate.upper()
+    try:
+        return getpass.getuser().upper()
+    except Exception:
+        return "USER"
+
+
+def parse_ollama_endpoint():
+    raw = os.environ.get("OLLAMA_HOST", "").strip()
+    if not raw:
+        return "127.0.0.1", 11434
+    if "://" not in raw:
+        raw = "http://" + raw
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        host = parsed.hostname or "127.0.0.1"
+        if host in ("0.0.0.0", "::", "*"):
+            host = "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 11434)
+        return host, port
+    except Exception:
+        return "127.0.0.1", 11434
+
+
 def vlen(s):
     return len(ANSI_RE.sub("", s))
 
 
 def fit_cell(s, width):
+    if width <= 0:
+        return ""
     vl = vlen(s)
     if vl <= width:
         return s + (" " * (width - vl))
@@ -117,6 +157,7 @@ def fmt_speed(bps):
 class WindowsHostMonitor:
     def __init__(self):
         self.lock = threading.Lock()
+        self.stop_evt = threading.Event()
         self.ready = False
         self.data = {
             "cpu": 0.0,
@@ -128,55 +169,74 @@ class WindowsHostMonitor:
         self.proc = None
 
     def start(self):
-        ps_bin = shutil.which("powershell.exe") or "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+        threading.Thread(target=self._supervise, daemon=True).start()
+
+    def _supervise(self):
+        ps_bin = (
+            shutil.which("powershell.exe")
+            or "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+        )
         if not os.path.exists(ps_bin):
             return
         encoded = base64.b64encode(PS_SCRIPT.encode("utf-16le")).decode("ascii")
-        try:
-            self.proc = subprocess.Popen(
-                [ps_bin, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                bufsize=1,
-            )
-            threading.Thread(target=self._reader, daemon=True).start()
-        except Exception:
-            self.proc = None
-
-    def _reader(self):
-        if not self.proc or not self.proc.stdout:
-            return
-        for raw in self.proc.stdout:
-            parts = raw.strip().split("|")
-            if len(parts) != 5:
-                continue
+        restarts = 0
+        while not self.stop_evt.is_set() and restarts < 6:
             try:
-                vals = [float(p.replace(",", ".")) for p in parts]
-                with self.lock:
-                    self.data["cpu"] = max(0.0, min(100.0, vals[0]))
-                    self.data["mem_used_kb"] = vals[1]
-                    self.data["mem_tot_kb"] = max(1.0, vals[2])
-                    self.data["rx"] = max(0.0, vals[3])
-                    self.data["tx"] = max(0.0, vals[4])
-                    self.ready = True
+                self.proc = subprocess.Popen(
+                    [ps_bin, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+                if self.proc.stdout:
+                    for raw in self.proc.stdout:
+                        if self.stop_evt.is_set():
+                            break
+                        parts = raw.strip().split("|")
+                        if len(parts) != 5:
+                            continue
+                        try:
+                            vals = [float(p.replace(",", ".")) for p in parts]
+                            with self.lock:
+                                self.data["cpu"] = max(0.0, min(100.0, vals[0]))
+                                self.data["mem_used_kb"] = vals[1]
+                                self.data["mem_tot_kb"] = max(1.0, vals[2])
+                                self.data["rx"] = max(0.0, vals[3])
+                                self.data["tx"] = max(0.0, vals[4])
+                                self.ready = True
+                            restarts = 0
+                        except Exception:
+                            continue
             except Exception:
-                continue
+                pass
+            finally:
+                with self.lock:
+                    self.ready = False
+                self._terminate_proc()
+            restarts += 1
+            self.stop_evt.wait(min(15.0, 2.0 * restarts))
+
+    def _terminate_proc(self):
+        proc = self.proc
+        self.proc = None
+        if proc:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
     def snapshot(self):
         with self.lock:
             return self.ready, dict(self.data)
 
     def stop(self):
-        if self.proc:
-            try:
-                self.proc.terminate()
-                self.proc.wait(timeout=1)
-            except Exception:
-                try:
-                    self.proc.kill()
-                except Exception:
-                    pass
+        self.stop_evt.set()
+        self._terminate_proc()
 
 
 def read_active_ports():
@@ -186,7 +246,7 @@ def read_active_ports():
         if not os.path.exists(path):
             continue
         try:
-            with open(path) as f:
+            with open(path, encoding="utf-8", errors="ignore") as f:
                 next(f, None)
                 for line in f:
                     parts = line.split()
@@ -199,11 +259,35 @@ def read_active_ports():
     return sorted(ports)
 
 
+def detect_lan_ip():
+    try:
+        out = subprocess.check_output(
+            ["hostname", "-I"], stderr=subprocess.DEVNULL, text=True
+        ).strip()
+        if out:
+            return out.split()[0]
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["ip", "-4", "route", "get", "1.1.1.1"], stderr=subprocess.DEVNULL, text=True
+        )
+        m = re.search(r"\bsrc\s+(\d+\.\d+\.\d+\.\d+)", out)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return "127.0.0.1"
+
+
 class NetHealthMonitor:
     """Zero-TIME_WAIT background monitor for IP/VPN, WAN/DNS, and Ollama."""
+
     def __init__(self):
         self.lock = threading.Lock()
         self.stop_evt = threading.Event()
+        self.net_probe = os.environ.get("HYPERION_NET_PROBE", "1") != "0"
+        self.ollama_host, self.ollama_port = parse_ollama_endpoint()
         self.state = {
             "lan_ip": "127.0.0.1",
             "vpn_iface": "",
@@ -211,7 +295,9 @@ class NetHealthMonitor:
             "wan_ok": True,
             "dns_ok": True,
             "rtt_ms": 0,
+            "offgrid": not self.net_probe,
             "ollama_up": False,
+            "ollama_port": self.ollama_port,
         }
 
     def start(self):
@@ -221,13 +307,7 @@ class NetHealthMonitor:
         self.stop_evt.set()
 
     def _check_once(self):
-        lan_ip = "127.0.0.1"
-        try:
-            out = subprocess.check_output(["hostname", "-I"], stderr=subprocess.DEVNULL, text=True).strip()
-            if out:
-                lan_ip = out.split()[0]
-        except Exception:
-            pass
+        lan_ip = detect_lan_ip()
 
         vpn_iface, vpn_ip = "", ""
         try:
@@ -235,7 +315,8 @@ class NetHealthMonitor:
                 if re.match(r"^(tun|tap|wg|tailscale|ppp)", iface):
                     out = subprocess.check_output(
                         ["ip", "-4", "addr", "show", iface],
-                        stderr=subprocess.DEVNULL, text=True
+                        stderr=subprocess.DEVNULL,
+                        text=True,
                     )
                     m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out)
                     if m:
@@ -244,41 +325,43 @@ class NetHealthMonitor:
         except Exception:
             pass
 
-        wan_ok, rtt_ms = False, 0
-        try:
-            u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            u.settimeout(1.2)
-            t0 = time.monotonic()
-            u.sendto(DNS_UDP_QUERY, ("1.1.1.1", 53))
-            u.recvfrom(512)
-            rtt_ms = max(1, int((time.monotonic() - t0) * 1000))
-            u.close()
-            wan_ok = True
-        except Exception:
-            wan_ok = False
-
-        dns_ok, dns_ms = False, 0
-        try:
-            t1 = time.monotonic()
-            socket.getaddrinfo("cloudflare.com", 443, socket.AF_INET)
-            dns_ms = max(1, int((time.monotonic() - t1) * 1000))
-            dns_ok = True
-        except Exception:
-            dns_ok = False
-
-        if not wan_ok and dns_ok:
-            wan_ok = True
-            rtt_ms = dns_ms
-
-        ollama_up = 11434 in read_active_ports()
-        if not ollama_up and IS_WSL:
+        wan_ok, dns_ok, rtt_ms = True, True, 0
+        if self.net_probe:
+            wan_ok, rtt_ms = False, 0
             try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(0.15)
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-                s.connect(("127.0.0.1", 11434))
-                s.close()
-                ollama_up = True
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+                    u.settimeout(1.2)
+                    t0 = time.monotonic()
+                    u.sendto(DNS_UDP_QUERY, ("1.1.1.1", 53))
+                    u.recvfrom(512)
+                    rtt_ms = max(1, int((time.monotonic() - t0) * 1000))
+                    wan_ok = True
+            except Exception:
+                wan_ok = False
+
+            dns_ok, dns_ms = False, 0
+            try:
+                t1 = time.monotonic()
+                socket.getaddrinfo("cloudflare.com", 443, socket.AF_INET)
+                dns_ms = max(1, int((time.monotonic() - t1) * 1000))
+                dns_ok = True
+            except Exception:
+                dns_ok = False
+
+            if not wan_ok and dns_ok:
+                wan_ok = True
+                rtt_ms = dns_ms
+
+        o_host, o_port = self.ollama_host, self.ollama_port
+        is_local = o_host in ("127.0.0.1", "localhost", "::1")
+        ollama_up = is_local and (o_port in read_active_ports())
+        if not ollama_up and (IS_WSL or not is_local):
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.15)
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    s.connect((o_host, o_port))
+                    ollama_up = True
             except Exception:
                 ollama_up = False
 
@@ -290,7 +373,9 @@ class NetHealthMonitor:
                 "wan_ok": wan_ok,
                 "dns_ok": dns_ok,
                 "rtt_ms": rtt_ms,
+                "offgrid": not self.net_probe,
                 "ollama_up": ollama_up,
+                "ollama_port": o_port,
             })
 
     def _loop(self):
@@ -305,7 +390,7 @@ class NetHealthMonitor:
 
 def read_linux_cpu():
     try:
-        with open("/proc/stat") as f:
+        with open("/proc/stat", encoding="utf-8") as f:
             p = list(map(int, f.readline().split()[1:]))
         return sum(p), p[3] + (p[4] if len(p) > 4 else 0)
     except Exception:
@@ -313,20 +398,23 @@ def read_linux_cpu():
 
 
 def read_linux_mem():
-    info = {}
-    with open("/proc/meminfo") as f:
-        for line in f:
-            k, v = line.split(":", 1)
-            info[k] = int(v.strip().split()[0])
-    tot = max(1, info.get("MemTotal", 1))
-    avail = info.get("MemAvailable", info.get("MemFree", 0))
-    return max(0, tot - avail), tot
+    try:
+        info = {}
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                info[k] = int(v.strip().split()[0])
+        tot = max(1, info.get("MemTotal", 1))
+        avail = info.get("MemAvailable", info.get("MemFree", 0))
+        return max(0, tot - avail), tot
+    except Exception:
+        return 0, 1
 
 
 def read_linux_net():
     rx = tx = 0
     try:
-        with open("/proc/net/dev") as f:
+        with open("/proc/net/dev", encoding="utf-8") as f:
             for line in f.readlines()[2:]:
                 if ":" not in line:
                     continue
@@ -344,23 +432,28 @@ def read_linux_net():
 def read_primary_disk():
     target = "/mnt/c" if (IS_WSL and os.path.exists("/mnt/c")) else "/"
     label = "C:" if target == "/mnt/c" else "/"
-    st = os.statvfs(target)
-    tot = (st.f_blocks * st.f_frsize) / (1024**3)
-    used = max(0, (st.f_blocks - st.f_bfree) * st.f_frsize) / (1024**3)
-    pct = (used * 100.0 / tot) if tot else 0.0
-    return label, used, tot, pct
+    try:
+        st = os.statvfs(target)
+        tot = (st.f_blocks * st.f_frsize) / (1024**3)
+        used = max(0, (st.f_blocks - st.f_bfree) * st.f_frsize) / (1024**3)
+        pct = (used * 100.0 / tot) if tot else 0.0
+        return label, used, tot, pct
+    except Exception:
+        return label, 0.0, 0.0, 0.0
 
 
 def main():
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     wakeup = threading.Event()
-    signal.signal(signal.SIGWINCH, lambda *_: wakeup.set())
+    if hasattr(signal, "SIGWINCH"):
+        signal.signal(signal.SIGWINCH, lambda *_: wakeup.set())
 
     def handle_exit(*_):
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, handle_exit)
-    signal.signal(signal.SIGHUP, handle_exit)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, handle_exit)
 
     host_mon = WindowsHostMonitor() if IS_WSL else None
     if host_mon:
@@ -371,7 +464,7 @@ def main():
     sys.stdout.write("\033[?25l\033[2J")
     sys.stdout.flush()
 
-    user = os.environ.get("USER", "Kyle").upper()
+    user = get_operator_name()
     host = socket.gethostname().upper()
     prev_tot, prev_idl = read_linux_cpu()
     prev_rx, prev_tx = read_linux_net()
@@ -416,14 +509,9 @@ def main():
 
             nstate = net_mon.snapshot()
             dsk_lbl, dsk_u, dsk_t, dsk_pct = read_primary_disk()
-            user_ports = [p for p in read_active_ports() if p != 11434]
+            user_ports = [p for p in read_active_ports() if p != nstate["ollama_port"]]
 
-            iw = max(70, cols - 2)
-            cw = iw - 3
-            c1 = cw // 4
-            c2 = cw // 4
-            c3 = cw // 4
-            c4 = cw - c1 - c2 - c3
+            iw = max(24, cols - 2)
 
             cpu_c = RED if cpu_pct >= 80 else (AMB if cpu_pct >= 50 else WHT)
             mem_c = RED if mem_pct >= 85 else (AMB if mem_pct >= 65 else WHT)
@@ -437,7 +525,9 @@ def main():
             else:
                 col1_r1 = f"  {DIM}NET {RST} {BLU}{nstate['lan_ip']}{RST}"
 
-            if not nstate["wan_ok"]:
+            if nstate["offgrid"]:
+                col1_r2 = f"  {DIM}LINK{RST} {CYN}OFF-GRID{RST}"
+            elif not nstate["wan_ok"]:
                 col1_r2 = f"  {DIM}LINK{RST} {RED}OFFLINE{RST}"
             elif not nstate["dns_ok"]:
                 col1_r2 = f"  {DIM}LINK{RST} {RED}DNS FAIL{RST}"
@@ -453,7 +543,10 @@ def main():
             col3_r2 = f"  {DIM}MEM {RST} {mem_c}{mem_u_g:.1f} / {mem_t_g:.1f}G{RST} {DIM}({mem_pct:.0f}%){RST}"
 
             # Column 4: STORAGE & AI
-            col4_r1 = f"  {DIM}DISK{RST} {dsk_c}{dsk_lbl} {dsk_u:.0f} / {dsk_t:.0f}G{RST} {DIM}({dsk_pct:.0f}%){RST}"
+            if dsk_t > 0:
+                col4_r1 = f"  {DIM}DISK{RST} {dsk_c}{dsk_lbl} {dsk_u:.0f} / {dsk_t:.0f}G{RST} {DIM}({dsk_pct:.0f}%){RST}"
+            else:
+                col4_r1 = f"  {DIM}DISK{RST} {DIM}{dsk_lbl} N/A{RST}"
             oll_str = f"{GRN}OLLAMA:READY{RST}" if nstate["ollama_up"] else f"{DIM}OLLAMA:OFF{RST}"
             if user_ports:
                 p_str = " ".join(f":{p}" for p in user_ports[:2])
@@ -461,31 +554,35 @@ def main():
             else:
                 col4_r2 = f"  {DIM}AI  {RST} {oll_str}"
 
-            # Slogan Centered under HYPERION
-            sub_raw = os.environ.get("HYPERION_SUBTITLE", "SOVEREIGN OFF-GRID MAINFRAME · K'ZE SECURITY LAB")
+            # Slogan centered under HYPERION
+            title_txt = os.environ.get("HYPERION_TITLE", "HYPERION").strip() or "HYPERION"
+            sub_raw = os.environ.get("HYPERION_SUBTITLE", "SOVEREIGN OFF-GRID MAINFRAME").strip()
             slogan_wide = " ".join(sub_raw)
             slogan_med = sub_raw
-            slogan_short = os.environ.get("HYPERION_LAB_NAME", "K'ZE SECURITY LAB")
+            slogan_short = title_txt
 
             if len(slogan_wide) <= iw - 4:
                 slogan = slogan_wide
             elif len(slogan_med) <= iw - 4:
                 slogan = slogan_med
             else:
-                slogan = slogan_short
+                slogan = slogan_short[: max(0, iw - 2)]
 
             out_rows = []
 
             # Row 1: Top Border
-            l_hdr = f" {WHT}{os.environ.get("HYPERION_TITLE", "HYPERION // WORKSTATION")}{RST} "
+            l_hdr = f" {WHT}{title_txt}{RST} "
             r_hdr = f" {DIM}{user}@{host} · {time.strftime('%Y-%m-%d %H:%M:%S %Z')}{RST}  {sync_dot} "
             mid1 = iw - vlen(l_hdr) - vlen(r_hdr) - 2
             if mid1 < 0:
                 r_hdr = f" {WHT}{time.strftime('%H:%M:%S')}{RST} {sync_dot} "
-                mid1 = max(0, iw - vlen(l_hdr) - vlen(r_hdr) - 2)
-            out_rows.append(f"{BDR}┌─{RST}{l_hdr}{BDR}{'─' * mid1}{RST}{r_hdr}{BDR}─┐{RST}")
+                mid1 = iw - vlen(l_hdr) - vlen(r_hdr) - 2
+            if mid1 >= 0:
+                out_rows.append(f"{BDR}┌─{RST}{l_hdr}{BDR}{'─' * mid1}{RST}{r_hdr}{BDR}─┐{RST}")
+            else:
+                out_rows.append(f"{BDR}┌{'─' * iw}┐{RST}")
 
-            # Row 2: 1 Blank Space Line ABOVE HYPERION
+            # Row 2: Blank line above wordmark
             out_rows.append(f"{BDR}│{RST}{' ' * iw}{BDR}│{RST}")
 
             # Rows 3-8: Centered 6-line Metallic Wordmark HYPERION
@@ -499,41 +596,65 @@ def main():
                     pr = iw - len(shown) - pl
                 out_rows.append(f"{BDR}│{RST}{' ' * pl}{GRAD[idx]}{shown}{RST}{' ' * pr}{BDR}│{RST}")
 
-            # Row 8: 1 Blank Space Line ABOVE Slogan
+            # Row 9: Blank line above slogan
             out_rows.append(f"{BDR}│{RST}{' ' * iw}{BDR}│{RST}")
 
-            # Row 9: Centered Hyperion Slogan
+            # Row 10: Centered Slogan
             pl = max(0, (iw - len(slogan)) // 2)
             pr = max(0, iw - len(slogan) - pl)
             out_rows.append(f"{BDR}│{RST}{' ' * pl}{DIM}{slogan}{RST}{' ' * pr}{BDR}│{RST}")
 
-            # Row 10: 1 Blank Space Line BELOW Slogan
+            # Row 11: Blank line below slogan
             out_rows.append(f"{BDR}│{RST}{' ' * iw}{BDR}│{RST}")
 
-            # Row 11: Labeled 4-Column Divider
-            out_rows.append(
-                f"{BDR}├{RST}{div_seg(c1, 'NETWORK')}"
-                f"{BDR}┬{RST}{div_seg(c2, 'TRAFFIC')}"
-                f"{BDR}┬{RST}{div_seg(c3, 'COMPUTE')}"
-                f"{BDR}┬{RST}{div_seg(c4, 'STORAGE & AI')}{BDR}┤{RST}"
-            )
-
-            # Rows 12-13: Clean 2-Row Diagnostic Grid
-            out_rows.append(
-                f"{BDR}│{RST}{fit_cell(col1_r1, c1)}"
-                f"{BDR}│{RST}{fit_cell(col2_r1, c2)}"
-                f"{BDR}│{RST}{fit_cell(col3_r1, c3)}"
-                f"{BDR}│{RST}{fit_cell(col4_r1, c4)}{BDR}│{RST}"
-            )
-            out_rows.append(
-                f"{BDR}│{RST}{fit_cell(col1_r2, c1)}"
-                f"{BDR}│{RST}{fit_cell(col2_r2, c2)}"
-                f"{BDR}│{RST}{fit_cell(col3_r2, c3)}"
-                f"{BDR}│{RST}{fit_cell(col4_r2, c4)}{BDR}│{RST}"
-            )
-
-            # Row 14: Clean Bottom Border
-            out_rows.append(f"{BDR}└{'─' * c1}┴{'─' * c2}┴{'─' * c3}┴{'─' * c4}┘{RST}")
+            # Rows 12-15: Responsive Telemetry Grid
+            if iw >= 72:
+                cw = iw - 3
+                c1 = cw // 4
+                c2 = cw // 4
+                c3 = cw // 4
+                c4 = cw - c1 - c2 - c3
+                out_rows.append(
+                    f"{BDR}├{RST}{div_seg(c1, 'NETWORK')}"
+                    f"{BDR}┬{RST}{div_seg(c2, 'TRAFFIC')}"
+                    f"{BDR}┬{RST}{div_seg(c3, 'COMPUTE')}"
+                    f"{BDR}┬{RST}{div_seg(c4, 'STORAGE & AI')}{BDR}┤{RST}"
+                )
+                out_rows.append(
+                    f"{BDR}│{RST}{fit_cell(col1_r1, c1)}"
+                    f"{BDR}│{RST}{fit_cell(col2_r1, c2)}"
+                    f"{BDR}│{RST}{fit_cell(col3_r1, c3)}"
+                    f"{BDR}│{RST}{fit_cell(col4_r1, c4)}{BDR}│{RST}"
+                )
+                out_rows.append(
+                    f"{BDR}│{RST}{fit_cell(col1_r2, c1)}"
+                    f"{BDR}│{RST}{fit_cell(col2_r2, c2)}"
+                    f"{BDR}│{RST}{fit_cell(col3_r2, c3)}"
+                    f"{BDR}│{RST}{fit_cell(col4_r2, c4)}{BDR}│{RST}"
+                )
+                out_rows.append(f"{BDR}└{'─' * c1}┴{'─' * c2}┴{'─' * c3}┴{'─' * c4}┘{RST}")
+            elif iw >= 44:
+                cw = iw - 1
+                c1 = cw // 2
+                c2 = cw - c1
+                out_rows.append(
+                    f"{BDR}├{RST}{div_seg(c1, 'NETWORK')}"
+                    f"{BDR}┬{RST}{div_seg(c2, 'COMPUTE & AI')}{BDR}┤{RST}"
+                )
+                out_rows.append(
+                    f"{BDR}│{RST}{fit_cell(col1_r1, c1)}"
+                    f"{BDR}│{RST}{fit_cell(col3_r1, c2)}{BDR}│{RST}"
+                )
+                out_rows.append(
+                    f"{BDR}│{RST}{fit_cell(col1_r2, c1)}"
+                    f"{BDR}│{RST}{fit_cell(col4_r2, c2)}{BDR}│{RST}"
+                )
+                out_rows.append(f"{BDR}└{'─' * c1}┴{'─' * c2}┘{RST}")
+            else:
+                out_rows.append(f"{BDR}├{RST}{div_seg(iw, 'TELEMETRY')}{BDR}┤{RST}")
+                out_rows.append(f"{BDR}│{RST}{fit_cell(col3_r1, iw)}{BDR}│{RST}")
+                out_rows.append(f"{BDR}│{RST}{fit_cell(col4_r2, iw)}{BDR}│{RST}")
+                out_rows.append(f"{BDR}└{'─' * iw}┘{RST}")
 
             sys.stdout.write("\033[H" + "\n".join(out_rows[:term_rows]))
             sys.stdout.flush()

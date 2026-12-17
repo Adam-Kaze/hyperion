@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if command -v clip.exe >/dev/null 2>&1; then
+    CLIP_BIN="clip.exe"
+elif [ -x "/mnt/c/Windows/System32/clip.exe" ]; then
+    CLIP_BIN="/mnt/c/Windows/System32/clip.exe"
+else
+    exit 1
+fi
+
+if command -v iconv >/dev/null 2>&1; then
+    iconv -f UTF-8 -t UTF-16 | "$CLIP_BIN"
+else
+    "$CLIP_BIN"
+fi

@@ -1,0 +1,1290 @@
+#!/usr/bin/env python3
+"""Hyperion TUI Installer & Environment Provisioner (Python 3 stdlib only)."""
+
+import argparse
+import base64
+import datetime
+import getpass
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+
+VERSION = "1.1.0"
+NERD_FONT_URL = (
+    "https://github.com/ryanoasis/nerd-fonts/releases/latest/download/JetBrainsMono.zip"
+)
+STARSHIP_INSTALL_URL = "https://starship.rs/install.sh"
+
+HOOK_START = "# >>> hyperion initialize >>>"
+HOOK_END = "# <<< hyperion initialize <<<"
+
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+BDR = "\033[38;2;48;54;61m" if USE_COLOR else ""
+DIM = "\033[38;2;110;118;129m" if USE_COLOR else ""
+SLV = "\033[38;2;177;186;196m" if USE_COLOR else ""
+WHT = "\033[1;38;2;240;246;252m" if USE_COLOR else ""
+BLU = "\033[38;2;108;182;255m" if USE_COLOR else ""
+GRN = "\033[38;2;86;211;100m" if USE_COLOR else ""
+AMB = "\033[38;2;227;179;65m" if USE_COLOR else ""
+RED = "\033[38;2;248;81;73m" if USE_COLOR else ""
+RST = "\033[0m" if USE_COLOR else ""
+
+SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+
+class InstallError(Exception):
+    pass
+
+
+class StepWarning(Exception):
+    pass
+
+
+class StepSkipped(Exception):
+    pass
+
+
+def term_width():
+    return max(60, min(92, shutil.get_terminal_size((78, 24)).columns))
+
+
+def is_wsl():
+    if (
+        os.environ.get("WSL_DISTRO_NAME")
+        or os.environ.get("WSL_INTEROP")
+        or os.path.exists("/proc/sys/fs/binfmt_misc/WSLInterop")
+    ):
+        return True
+    try:
+        return "microsoft" in platform.release().lower()
+    except Exception:
+        return False
+
+
+def detect_wsl_info():
+    """Detect WSL generation (WSL 3 primary default, WSL 2, WSL 1) and wslc support."""
+    if not is_wsl():
+        return {"is_wsl": False, "major": 0, "version": "", "label": "Native Linux", "has_wslc": False}
+
+    has_wslc = bool(
+        shutil.which("wslc.exe")
+        or shutil.which("container.exe")
+        or os.path.exists("/mnt/c/Windows/System32/wslc.exe")
+    )
+
+    # Probe `wsl.exe --version` (handles UTF-16LE and UTF-8 output cleanly)
+    wsl_bin = find_win_binary("wsl.exe", "System32/wsl.exe")
+    ver_str = ""
+    major = 0
+    if wsl_bin:
+        try:
+            res = subprocess.run([wsl_bin, "--version"], capture_output=True, timeout=3)
+            raw = res.stdout or b""
+            if raw:
+                text = raw.decode("utf-16-le", errors="ignore") if b"\x00" in raw else raw.decode("utf-8", errors="ignore")
+                text = text.lstrip("\ufeff")
+                for line in text.splitlines():
+                    m = re.search(r"\b(\d+)\.(\d+)(?:\.(\d+))?", line)
+                    if m:
+                        major = int(m.group(1))
+                        ver_str = m.group(0)
+                        break
+        except Exception:
+            pass
+
+    if major == 0:
+        if has_wslc:
+            major = 3
+        elif not os.environ.get("WSL_INTEROP") and "Microsoft" in platform.release() and "standard" not in platform.release().lower():
+            major = 1
+        else:
+            # Default primary target for modern WSL environments
+            major = 3
+
+    label = f"WSL {major}" + (f" ({ver_str})" if ver_str else "")
+    return {
+        "is_wsl": True,
+        "major": major,
+        "version": ver_str,
+        "label": label,
+        "has_wslc": has_wslc,
+    }
+
+
+def detect_os_pretty():
+    try:
+        with open("/etc/os-release", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("PRETTY_NAME="):
+                    return line.split("=", 1)[1].strip().strip('"')
+    except Exception:
+        pass
+    return platform.system()
+
+
+def detect_pkg_manager():
+    for mgr in ("pacman", "apt-get", "dnf", "zypper", "apk"):
+        if shutil.which(mgr):
+            return mgr
+    return None
+
+
+def detect_terminal_name():
+    if os.environ.get("WT_SESSION"):
+        return "Windows Terminal"
+    if os.environ.get("KITTY_WINDOW_ID"):
+        return "Kitty"
+    if os.environ.get("ALACRITTY_SOCKET") or os.environ.get("ALACRITTY_LOG"):
+        return "Alacritty"
+    if os.environ.get("WEZTERM_EXECUTABLE"):
+        return "WezTerm"
+    if os.environ.get("GHOSTTY_RESOURCES_DIR"):
+        return "Ghostty"
+    return os.environ.get("TERM_PROGRAM") or os.environ.get("TERM") or "Unknown"
+
+
+def find_win_binary(name, fallback_rel):
+    found = shutil.which(name)
+    if found:
+        return found
+    candidate = Path("/mnt/c/Windows") / fallback_rel
+    if candidate.exists():
+        return str(candidate)
+    return None
+
+
+def run_powershell(script, timeout=45):
+    ps_bin = find_win_binary(
+        "powershell.exe", "System32/WindowsPowerShell/v1.0/powershell.exe"
+    )
+    if not ps_bin:
+        return None
+    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    res = subprocess.run(
+        [ps_bin, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    return res
+
+
+def wslpath_to_unix(win_path):
+    if not win_path:
+        return None
+    wslpath_bin = shutil.which("wslpath")
+    if wslpath_bin:
+        res = subprocess.run(
+            [wslpath_bin, "-u", win_path], capture_output=True, text=True
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", win_path)
+    if m:
+        drive = m.group(1).lower()
+        rest = m.group(2).replace("\\", "/")
+        return f"/mnt/{drive}/{rest}"
+    return None
+
+
+def get_windows_paths():
+    script = (
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+        "$u=[Environment]::GetFolderPath('UserProfile');"
+        "$l=[Environment]::GetFolderPath('LocalApplicationData');"
+        "Write-Output \"$u|$l\""
+    )
+    try:
+        res = run_powershell(script, timeout=15)
+        if res and res.returncode == 0:
+            line = res.stdout.strip().splitlines()[-1]
+            parts = line.split("|", 1)
+            if len(parts) == 2 and parts[0] and parts[1]:
+                return {
+                    "user_win": parts[0].strip(),
+                    "local_win": parts[1].strip(),
+                    "user_wsl": wslpath_to_unix(parts[0].strip()),
+                    "local_wsl": wslpath_to_unix(parts[1].strip()),
+                }
+    except Exception:
+        pass
+    return None
+
+
+def strip_jsonc(text):
+    """Strip // comments, /* */ comments, and trailing commas while preserving strings."""
+    out = []
+    i = 0
+    n = len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    cleaned = "".join(out)
+    # Remove trailing commas before } or ] outside strings
+    result = []
+    i = 0
+    n = len(cleaned)
+    in_str = False
+    while i < n:
+        ch = cleaned[i]
+        if in_str:
+            result.append(ch)
+            if ch == "\\" and i + 1 < n:
+                result.append(cleaned[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            result.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and cleaned[j] in " \t\r\n":
+                j += 1
+            if j < n and cleaned[j] in "}]":
+                i += 1
+                continue
+        result.append(ch)
+        i += 1
+    return "".join(result)
+
+
+def read_existing_env(env_path):
+    data = {}
+    if not env_path.exists():
+        return data
+    try:
+        for raw in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+                v = v[1:-1]
+            data[k] = v
+    except Exception:
+        pass
+    return data
+
+
+def format_env_value(val):
+    if re.fullmatch(r"[A-Za-z0-9_./:-]+", val):
+        return val
+    escaped = val.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
+    return f'"{escaped}"'
+
+
+def patch_shell_rc(rc_path, source_line, dry_run=False):
+    """Safely insert/replace delimited Hyperion block without truncating trailing user config."""
+    content = rc_path.read_text(encoding="utf-8", errors="ignore") if rc_path.exists() else ""
+    lines = content.splitlines()
+    new_lines = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        # Remove delimited modern block
+        if line.strip() == HOOK_START:
+            i += 1
+            while i < len(lines) and lines[i].strip() != HOOK_END:
+                i += 1
+            if i < len(lines) and lines[i].strip() == HOOK_END:
+                i += 1
+            continue
+        # Safely migrate legacy 2-line Hyperion marker WITHOUT touching lines after it
+        if line.strip() in (
+            "# === HYPERION WORKSTATION ===",
+            "# === HYPERION PERSISTENT HUD ===",
+        ):
+            i += 1
+            if i < len(lines) and ".config/hyperion/bashrc.sh" in lines[i]:
+                i += 1
+            continue
+        new_lines.append(line)
+        i += 1
+
+    while new_lines and new_lines[-1].strip() == "":
+        new_lines.pop()
+
+    if new_lines:
+        new_lines.append("")
+    new_lines.extend([HOOK_START, source_line, HOOK_END])
+    final_text = "\n".join(new_lines) + "\n"
+
+    if not dry_run:
+        rc_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(rc_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(final_text)
+    return True
+
+
+class InstallerUI:
+    def __init__(self, log_path, dry_run=False):
+        self.log_path = Path(log_path)
+        self.dry_run = dry_run
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._log_lock = threading.Lock()
+        self.warnings = []
+        with open(self.log_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(f"Hyperion Installer v{VERSION} — {datetime.datetime.now().isoformat()}\n")
+
+    def log(self, text):
+        with self._log_lock:
+            with open(self.log_path, "a", encoding="utf-8", newline="\n") as f:
+                f.write(text.rstrip("\n") + "\n")
+
+    def banner(self):
+        w = term_width()
+        inner = w - 2
+        left = f" {WHT}HYPERION{RST} "
+        tag = "DRY-RUN" if self.dry_run else f"INSTALLER v{VERSION}"
+        right = f" {DIM}{tag}{RST} "
+        raw_l = len(" HYPERION ")
+        raw_r = len(f" {tag} ")
+        fill = max(1, inner - raw_l - raw_r - 2)
+        sub = "Sovereign Terminal Workspace & Persistent Telemetry HUD"
+        print()
+        print(f"{BDR}┌─{RST}{left}{BDR}{'─' * fill}{RST}{right}{BDR}─┐{RST}")
+        print(f"{BDR}│{RST}  {SLV}{sub:<{inner - 2}}{RST}{BDR}│{RST}")
+        print(f"{BDR}└{'─' * inner}┘{RST}")
+        print()
+
+    def info_grid(self, pairs):
+        for k, v in pairs:
+            print(f"  {DIM}{k:<16}{RST} {SLV}{v}{RST}")
+        print()
+
+    def section(self, title):
+        w = term_width()
+        rem = max(4, w - len(title) - 5)
+        print(f"{BDR}──{RST} {WHT}{title}{RST} {BDR}{'─' * rem}{RST}")
+
+    def prompt_text(self, label, default=""):
+        hint = f" {DIM}[{default}]{RST}" if default else ""
+        try:
+            ans = input(f"  {BLU}›{RST} {SLV}{label}{RST}{hint}: ").strip()
+        except EOFError:
+            ans = ""
+        return ans if ans else default
+
+    def prompt_yes_no(self, label, default=True):
+        hint = "Y/n" if default else "y/N"
+        try:
+            ans = input(f"  {BLU}›{RST} {SLV}{label}{RST} {DIM}[{hint}]{RST}: ").strip().lower()
+        except EOFError:
+            return default
+        if not ans:
+            return default
+        return ans in ("y", "yes")
+
+    def run_step(self, label, fn):
+        """Run fn(update_status) with live Braille spinner and elapsed timer."""
+        state = {"detail": "", "progress": None, "done": False, "err": None, "result": ""}
+        t0 = time.monotonic()
+
+        def update(detail="", progress=None):
+            if detail is not None:
+                state["detail"] = detail
+            state["progress"] = progress
+
+        def worker():
+            try:
+                res = fn(update)
+                state["result"] = res or ""
+            except Exception as exc:
+                state["err"] = exc
+            finally:
+                state["done"] = True
+
+        th = threading.Thread(target=worker, daemon=True)
+        th.start()
+
+        idx = 0
+        if USE_COLOR:
+            while not state["done"]:
+                spin = SPINNER_FRAMES[idx % len(SPINNER_FRAMES)]
+                idx += 1
+                elapsed = time.monotonic() - t0
+                detail = state["detail"]
+                prog = state["progress"]
+                if prog is not None:
+                    pct = max(0, min(100, int(prog)))
+                    bar_w = 18
+                    filled = int(round(bar_w * pct / 100.0))
+                    bar = f"{BLU}{'━' * filled}{BDR}{'─' * (bar_w - filled)}{RST}"
+                    suffix = f"{bar} {SLV}{pct:3d}%{RST} {DIM}{detail}{RST}"
+                else:
+                    suffix = f"{DIM}{detail}{RST}" if detail else ""
+                sys.stdout.write(
+                    f"\r\033[2K  {BLU}{spin}{RST} {WHT}{label:<24}{RST} {suffix} {DIM}({elapsed:.1f}s){RST}"
+                )
+                sys.stdout.flush()
+                time.sleep(0.08)
+            sys.stdout.write("\r\033[2K")
+        else:
+            th.join()
+
+        th.join()
+        elapsed = time.monotonic() - t0
+        err = state["err"]
+
+        if err is None:
+            msg = state["result"] or state["detail"] or "done"
+            print(f"  {GRN}✓{RST} {SLV}{label:<24}{RST} {DIM}{msg} ({elapsed:.1f}s){RST}")
+            return True
+        if isinstance(err, StepSkipped):
+            print(f"  {BLU}●{RST} {SLV}{label:<24}{RST} {DIM}{err}{RST}")
+            return True
+        if isinstance(err, StepWarning):
+            self.warnings.append(f"{label}: {err}")
+            print(f"  {AMB}!{RST} {SLV}{label:<24}{RST} {AMB}{err}{RST}")
+            return True
+
+        print(f"  {RED}✗{RST} {WHT}{label:<24}{RST} {RED}{err}{RST}")
+        self._print_log_tail()
+        return False
+
+    def _print_log_tail(self, lines=12):
+        print(f"\n  {DIM}Recent log ({self.log_path}):{RST}")
+        try:
+            tail = self.log_path.read_text(encoding="utf-8", errors="ignore").splitlines()[-lines:]
+            for ln in tail:
+                print(f"    {DIM}{ln}{RST}")
+        except Exception:
+            pass
+        print()
+
+    def run_cmd(self, cmd, check=True, env=None):
+        self.log(f"$ {' '.join(cmd)}")
+        if self.dry_run:
+            self.log("[dry-run] skipped command")
+            return 0
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=env,
+        )
+        if proc.stdout:
+            for line in proc.stdout:
+                self.log(line)
+        rc = proc.wait()
+        if check and rc != 0:
+            raise InstallError(f"Command failed (exit {rc}): {cmd[0]}")
+        return rc
+
+    def download_file(self, url, dest, update_cb, label_prefix=""):
+        self.log(f"GET {url} -> {dest}")
+        if self.dry_run:
+            update_cb(f"{label_prefix}dry-run", 100)
+            return
+        req = urllib.request.Request(url, headers={"User-Agent": f"Hyperion-Installer/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            done = 0
+            with open(dest, "wb") as out:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    done += len(chunk)
+                    if total > 0:
+                        pct = (done * 100.0) / total
+                        mb_d = done / 1048576.0
+                        mb_t = total / 1048576.0
+                        update_cb(f"{label_prefix}{mb_d:.1f}/{mb_t:.1f} MB", pct)
+                    else:
+                        update_cb(f"{label_prefix}{done / 1048576.0:.1f} MB", None)
+
+
+def ensure_sudo_cached(pkg_mgr, needed_pkgs, quick, dry_run):
+    if dry_run or not pkg_mgr or not needed_pkgs:
+        return
+    if getattr(os, "geteuid", lambda: 1000)() == 0:
+        return
+    if not shutil.which("sudo"):
+        return
+    # Check if sudo timestamp is already valid
+    probe = subprocess.run(["sudo", "-n", "true"], capture_output=True)
+    if probe.returncode == 0:
+        return
+    print(
+        f"  {AMB}▸{RST} {SLV}System packages needed ({', '.join(needed_pkgs)}). Requesting sudo authentication...{RST}"
+    )
+    subprocess.run(["sudo", "-v"], check=False)
+    print()
+
+
+def collect_missing_packages(pkg_mgr, wsl_env):
+    required = []
+    optional = []
+    if not shutil.which("tmux"):
+        required.append("tmux")
+    if not shutil.which("curl"):
+        required.append("curl")
+    if not shutil.which("lsd"):
+        optional.append("lsd")
+    if not (shutil.which("bat") or shutil.which("batcat")):
+        optional.append("bat")
+    if not shutil.which("tree"):
+        optional.append("tree")
+    if not wsl_env:
+        if not shutil.which("xclip") and not shutil.which("wl-copy"):
+            optional.extend(["xclip", "wl-clipboard"])
+    if pkg_mgr == "pacman" and not shutil.which("starship"):
+        required.append("starship")
+    elif pkg_mgr == "apk" and not shutil.which("starship"):
+        required.append("starship")
+    return required, optional
+
+
+def install_os_packages(ui, pkg_mgr, required, optional, update_cb):
+    if not pkg_mgr:
+        if required:
+            raise StepWarning(f"Unknown package manager; install manually: {', '.join(required)}")
+        raise StepSkipped("core tools already present")
+
+    if not required and not optional:
+        raise StepSkipped("all packages already installed")
+
+    sudo = [] if getattr(os, "geteuid", lambda: 1000)() == 0 else (["sudo"] if shutil.which("sudo") else [])
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+
+    def run_pkg_install(pkgs, fatal=True):
+        if not pkgs:
+            return True
+        if pkg_mgr == "apt-get":
+            cmd = sudo + ["apt-get", "install", "-y", "-qq"] + pkgs
+        elif pkg_mgr == "pacman":
+            cmd = sudo + ["pacman", "-S", "--needed", "--noconfirm"] + pkgs
+        elif pkg_mgr == "dnf":
+            cmd = sudo + ["dnf", "install", "-y", "-q"] + pkgs
+        elif pkg_mgr == "zypper":
+            cmd = sudo + ["zypper", "--non-interactive", "install", "-y"] + pkgs
+        elif pkg_mgr == "apk":
+            cmd = sudo + ["apk", "add", "--no-cache"] + pkgs
+        else:
+            return False
+        rc = ui.run_cmd(cmd, check=fatal, env=env)
+        return rc == 0
+
+    if pkg_mgr == "apt-get":
+        update_cb("updating apt index...")
+        ui.run_cmd(sudo + ["apt-get", "update", "-qq"], check=False, env=env)
+
+    if required:
+        update_cb(f"installing {', '.join(required)}...")
+        run_pkg_install(required, fatal=True)
+
+    missing_opt = []
+    if optional:
+        update_cb(f"installing optional ({', '.join(optional)})...")
+        if not run_pkg_install(optional, fatal=False):
+            # Try individually so one unavailable package doesn't block the rest
+            for p in optional:
+                update_cb(f"installing {p}...")
+                if not run_pkg_install([p], fatal=False):
+                    missing_opt.append(p)
+
+    installed = required + [p for p in optional if p not in missing_opt]
+    if missing_opt:
+        raise StepWarning(f"installed {', '.join(installed) or 'core'}; skipped optional: {', '.join(missing_opt)}")
+    return ", ".join(installed)
+
+
+def install_starship(ui, local_bin, update_cb):
+    existing = shutil.which("starship") or (
+        str(local_bin / "starship") if (local_bin / "starship").exists() else None
+    )
+    if existing:
+        try:
+            ver = subprocess.check_output([existing, "--version"], text=True).strip().splitlines()[0]
+        except Exception:
+            ver = "installed"
+        raise StepSkipped(ver)
+
+    if ui.dry_run:
+        return "would install starship into ~/.local/bin"
+
+    local_bin.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as td:
+        installer_sh = Path(td) / "starship-install.sh"
+        update_cb("downloading installer...")
+        try:
+            ui.download_file(STARSHIP_INSTALL_URL, installer_sh, update_cb, "starship ")
+        except Exception as exc:
+            raise StepWarning(f"download failed ({exc}); install starship manually")
+        update_cb("installing into ~/.local/bin...", None)
+        ui.run_cmd(["sh", str(installer_sh), "-y", "-b", str(local_bin)], check=True)
+    return "installed to ~/.local/bin/starship"
+
+
+def linux_font_installed():
+    font_dir = Path.home() / ".local/share/fonts"
+    if font_dir.exists():
+        for p in font_dir.rglob("*.ttf"):
+            if "jetbrainsmononl" in p.name.lower() or "jetbrainsmono" in p.name.lower():
+                return True
+    fc_list = shutil.which("fc-list")
+    if fc_list:
+        try:
+            out = subprocess.check_output([fc_list, ":family"], text=True, stderr=subprocess.DEVNULL)
+            if "JetBrainsMonoNL Nerd Font" in out:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def windows_font_installed(win_paths):
+    if not win_paths or not win_paths.get("local_wsl"):
+        return False
+    win_fonts = Path(win_paths["local_wsl"]) / "Microsoft/Windows/Fonts"
+    if win_fonts.exists():
+        for p in win_fonts.glob("*.ttf"):
+            if "jetbrainsmononl" in p.name.lower() and "mono" in p.name.lower():
+                return True
+    sys_fonts = Path("/mnt/c/Windows/Fonts")
+    if sys_fonts.exists():
+        for p in sys_fonts.glob("*.ttf"):
+            if "jetbrainsmononl" in p.name.lower() and "mono" in p.name.lower():
+                return True
+    return False
+
+
+def install_nerd_font(ui, wsl_env, win_paths, update_cb):
+    need_linux = not wsl_env and not linux_font_installed()
+    need_win = wsl_env and win_paths and not windows_font_installed(win_paths)
+    if not need_linux and not need_win:
+        raise StepSkipped("JetBrainsMonoNL Nerd Font already installed")
+
+    if ui.dry_run:
+        target = "Windows user fonts" if wsl_env else "~/.local/share/fonts"
+        return f"would download & install to {target}"
+
+    with tempfile.TemporaryDirectory() as td:
+        zip_path = Path(td) / "JetBrainsMono.zip"
+        try:
+            ui.download_file(NERD_FONT_URL, zip_path, update_cb, "JetBrainsMono ")
+        except Exception as exc:
+            raise StepWarning(f"font download skipped ({exc})")
+
+        update_cb("extracting Mono NL faces...", None)
+        extracted = []
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            members = [m for m in zf.namelist() if m.lower().endswith(".ttf") and "/" not in m]
+            # Prefer NL Mono faces (matches JetBrainsMonoNL Nerd Font Mono)
+            selected = [
+                m for m in members
+                if "jetbrainsmononl" in m.lower() and "mono" in m.lower()
+                and any(w in m.lower() for w in ("regular", "bold", "italic", "medium"))
+            ]
+            if not selected:
+                selected = [m for m in members if "mono" in m.lower()][:6]
+            for m in selected:
+                out_file = Path(td) / Path(m).name
+                with zf.open(m) as src, open(out_file, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                extracted.append(out_file)
+
+        if not extracted:
+            raise StepWarning("no matching .ttf faces found in archive")
+
+        if need_linux:
+            dest_dir = Path.home() / ".local/share/fonts/Hyperion-JetBrainsMono"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            for f in extracted:
+                shutil.copy2(f, dest_dir / f.name)
+            if shutil.which("fc-cache"):
+                update_cb("refreshing fontconfig cache...", None)
+                ui.run_cmd(["fc-cache", "-f", str(dest_dir)], check=False)
+            return f"{len(extracted)} faces installed (~/.local/share/fonts)"
+
+        if need_win:
+            win_font_dir = Path(win_paths["local_wsl"]) / "Microsoft/Windows/Fonts"
+            win_font_dir.mkdir(parents=True, exist_ok=True)
+            reg_entries = []
+            for f in extracted:
+                shutil.copy2(f, win_font_dir / f.name)
+                reg_entries.append(f.name)
+            update_cb("registering Windows user fonts...", None)
+            files_ps = ",".join(f"'{n}'" for n in reg_entries)
+            ps_script = f"""
+$ErrorActionPreference = 'SilentlyContinue'
+$fontDir = Join-Path $env:LOCALAPPDATA 'Microsoft\\Windows\\Fonts'
+$regPath = 'HKCU:\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts'
+if (-not (Test-Path $regPath)) {{ New-Item -Path $regPath -Force | Out-Null }}
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class FontHelper {{
+    [DllImport("gdi32.dll", CharSet=CharSet.Unicode)]
+    public static extern int AddFontResourceW(string lpszFilename);
+}}
+"@
+foreach ($fn in @({files_ps})) {{
+    $full = Join-Path $fontDir $fn
+    $label = [System.IO.Path]::GetFileNameWithoutExtension($fn) + ' (TrueType)'
+    Set-ItemProperty -Path $regPath -Name $label -Value $full -Type String
+    [FontHelper]::AddFontResourceW($full) | Out-Null
+}}
+"""
+            res = run_powershell(ps_script, timeout=30)
+            if not res or res.returncode != 0:
+                raise StepWarning("copied .ttf files, but registry registration needs manual install")
+            return f"{len(extracted)} faces installed to Windows user fonts"
+
+    return "font ready"
+
+
+def find_windows_terminal_settings(win_paths):
+    if not win_paths or not win_paths.get("local_wsl"):
+        return None
+    local = Path(win_paths["local_wsl"])
+    candidates = [
+        local / "Packages/Microsoft.WindowsTerminal_8wekyb3d8bbwe/LocalState/settings.json",
+        local / "Packages/Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe/LocalState/settings.json",
+        local / "Microsoft/Windows Terminal/settings.json",
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    return None
+
+
+def configure_windows_terminal(ui, repo_dir, win_paths, backup_dir, update_cb):
+    if not win_paths or not win_paths.get("user_wsl"):
+        raise StepWarning("Windows user profile unreachable via WSL interop")
+
+    wall_wsl = Path(win_paths["user_wsl"]) / "Pictures/Wallpaper/Hyperion-BG.jpg"
+    wall_win = win_paths["user_win"].rstrip("\\") + "\\Pictures\\Wallpaper\\Hyperion-BG.jpg"
+    src_wall = repo_dir / "assets/Hyperion-BG.jpg"
+
+    update_cb("installing wallpaper...")
+    if not ui.dry_run and src_wall.exists():
+        wall_wsl.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_wall, wall_wsl)
+
+    wt_settings = find_windows_terminal_settings(win_paths)
+    if not wt_settings:
+        prefix = "dry-run: would copy wallpaper; " if ui.dry_run else "wallpaper copied; "
+        raise StepWarning(f"{prefix}Windows Terminal settings.json not found")
+
+    tpl_path = repo_dir / "config/windows-terminal.template.json"
+    tpl = json.loads(tpl_path.read_text(encoding="utf-8"))
+
+    update_cb("backing up & merging settings.json...")
+    raw_text = wt_settings.read_text(encoding="utf-8-sig")
+    try:
+        current = json.loads(strip_jsonc(raw_text))
+    except Exception as exc:
+        raise StepWarning(f"could not parse settings.json ({exc}); wallpaper copied")
+
+    # Backup original settings.json
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    if not ui.dry_run:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(wt_settings, backup_dir / "windows-terminal.settings.json")
+        shutil.copy2(wt_settings, wt_settings.with_name(f"settings.json.hyperion-bak-{ts}"))
+
+    # Upsert Hyperion Carbon scheme
+    schemes = current.setdefault("schemes", [])
+    tpl_scheme = tpl["schemes"][0]
+    schemes[:] = [s for s in schemes if s.get("name") != tpl_scheme["name"]]
+    schemes.append(tpl_scheme)
+
+    # Merge top-level copy preferences gently
+    for key in ("copyFormatting", "copyOnSelect"):
+        if key in tpl and key not in current:
+            current[key] = tpl[key]
+
+    # Merge profiles.defaults cleanly
+    profiles = current.setdefault("profiles", {})
+    defaults = profiles.setdefault("defaults", {})
+    tpl_defaults = dict(tpl["profiles"]["defaults"])
+    tpl_defaults["backgroundImage"] = wall_win
+    for k, v in tpl_defaults.items():
+        if k == "font" and isinstance(v, dict):
+            font_cfg = defaults.setdefault("font", {})
+            if isinstance(font_cfg, dict):
+                font_cfg.update(v)
+            else:
+                defaults["font"] = dict(v)
+        else:
+            defaults[k] = v
+
+    # Merge keybindings without duplicating existing keys/ids
+    kb_key = "keybindings" if "keybindings" in current else ("actions" if "actions" in current else "keybindings")
+    existing_kb = current.setdefault(kb_key, [])
+    existing_keys = set()
+    for item in existing_kb:
+        if not isinstance(item, dict):
+            continue
+        k_raw = item.get("keys", "")
+        if isinstance(k_raw, list):
+            for k_elem in k_raw:
+                existing_keys.add(str(k_elem).lower())
+        elif k_raw:
+            existing_keys.add(str(k_raw).lower())
+    for item in tpl.get("keybindings", []):
+        k_val = str(item.get("keys", "")).lower()
+        if k_val and k_val not in existing_keys:
+            existing_kb.append(item)
+            existing_keys.add(k_val)
+
+    if not ui.dry_run:
+        tmp_path = wt_settings.with_name("settings.json.hyperion.tmp")
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(current, f, indent=4)
+            f.write("\n")
+        os.replace(tmp_path, wt_settings)
+
+    return "Hyperion Carbon + wallpaper merged (backup saved)"
+
+
+def export_linux_terminal_themes(ui, conf_dir, repo_dir, update_cb):
+    themes_dir = conf_dir / "themes"
+    wall_dst = conf_dir / "Hyperion-BG.jpg"
+    src_wall = repo_dir / "assets/Hyperion-BG.jpg"
+
+    kitty_theme = """# Hyperion Carbon — include in ~/.config/kitty/kitty.conf:
+#   include ~/.config/hyperion/themes/kitty-hyperion-carbon.conf
+font_family      JetBrainsMonoNL Nerd Font Mono
+font_size        10.5
+foreground       #C9D1D9
+background       #0B0D11
+cursor           #E6EDF3
+selection_background #21262D
+color0  #161B22
+color1  #F85149
+color2  #3FB950
+color3  #D29922
+color4  #6CB6FF
+color5  #B392F0
+color6  #39C5CF
+color7  #B1BAC4
+color8  #484F58
+color9  #FF7B72
+color10 #56D364
+color11 #E3B341
+color12 #96D0FF
+color13 #D2A8FF
+color14 #76E3EA
+color15 #F0F6FC
+"""
+    alacritty_theme = """# Hyperion Carbon — import in ~/.config/alacritty/alacritty.toml:
+#   general.import = ["~/.config/hyperion/themes/alacritty-hyperion-carbon.toml"]
+[font]
+size = 10.5
+[font.normal]
+family = "JetBrainsMonoNL Nerd Font Mono"
+[colors.primary]
+background = "#0B0D11"
+foreground = "#C9D1D9"
+[colors.normal]
+black = "#161B22"
+red = "#F85149"
+green = "#3FB950"
+yellow = "#D29922"
+blue = "#6CB6FF"
+magenta = "#B392F0"
+cyan = "#39C5CF"
+white = "#B1BAC4"
+[colors.bright]
+black = "#484F58"
+red = "#FF7B72"
+green = "#56D364"
+yellow = "#E3B341"
+blue = "#96D0FF"
+magenta = "#D2A8FF"
+cyan = "#76E3EA"
+white = "#F0F6FC"
+"""
+    ghostty_theme = """# Hyperion Carbon — reference in ~/.config/ghostty/config:
+#   config-file = ~/.config/hyperion/themes/ghostty-hyperion-carbon.conf
+font-family = JetBrainsMonoNL Nerd Font Mono
+font-size = 10.5
+background = 0B0D11
+foreground = C9D1D9
+cursor-color = E6EDF3
+selection-background = 21262D
+palette = 0=#161B22
+palette = 1=#F85149
+palette = 2=#3FB950
+palette = 3=#D29922
+palette = 4=#6CB6FF
+palette = 5=#B392F0
+palette = 6=#39C5CF
+palette = 7=#B1BAC4
+palette = 8=#484F58
+palette = 9=#FF7B72
+palette = 10=#56D364
+palette = 11=#E3B341
+palette = 12=#96D0FF
+palette = 13=#D2A8FF
+palette = 14=#76E3EA
+palette = 15=#F0F6FC
+"""
+    update_cb("writing terminal color themes...")
+    if not ui.dry_run:
+        themes_dir.mkdir(parents=True, exist_ok=True)
+        for fname, body in (
+            ("kitty-hyperion-carbon.conf", kitty_theme),
+            ("alacritty-hyperion-carbon.toml", alacritty_theme),
+            ("ghostty-hyperion-carbon.conf", ghostty_theme),
+        ):
+            with open(themes_dir / fname, "w", encoding="utf-8", newline="\n") as f:
+                f.write(body)
+        if src_wall.exists():
+            shutil.copy2(src_wall, wall_dst)
+
+    detected = [t for t in ("kitty", "alacritty", "ghostty") if shutil.which(t)]
+    hint = f" ({', '.join(detected)} ready)" if detected else ""
+    return f"exported to ~/.config/hyperion/themes{hint}"
+
+
+def install_core_files(ui, repo_dir, operator_name, platform_id, wsl_label, backup_dir, update_cb):
+    home = Path.home()
+    local_bin = home / ".local/bin"
+    conf_dir = home / ".config/hyperion"
+    starship_dst = home / ".config/starship.toml"
+    bashrc_path = home / ".bashrc"
+    env_dst = conf_dir / "hyperion.env"
+    ws_dst = conf_dir / "workspaces.conf"
+    meta_dst = conf_dir / "install.meta"
+
+    update_cb("backing up existing shell configs...")
+    backed_up = []
+    if not ui.dry_run:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        for src, name in ((bashrc_path, "bashrc"), (starship_dst, "starship.toml")):
+            if src.exists():
+                shutil.copy2(src, backup_dir / name)
+                backed_up.append(name)
+
+    update_cb("installing binaries to ~/.local/bin...")
+    bin_files = [
+        p for p in sorted((repo_dir / "bin").iterdir())
+        if p.is_file() and p.name != "hyperion-installer.py"
+    ]
+    if not ui.dry_run:
+        local_bin.mkdir(parents=True, exist_ok=True)
+        conf_dir.mkdir(parents=True, exist_ok=True)
+        for f in bin_files:
+            dst = local_bin / f.name
+            shutil.copy2(f, dst)
+            os.chmod(dst, 0o755)
+        uninst = repo_dir / "uninstall.sh"
+        if uninst.exists():
+            dst_u = conf_dir / "uninstall.sh"
+            shutil.copy2(uninst, dst_u)
+            os.chmod(dst_u, 0o755)
+
+        shutil.copy2(repo_dir / "config/starship.toml", starship_dst)
+        shutil.copy2(repo_dir / "config/hws.sh", conf_dir / "hws.sh")
+        shutil.copy2(repo_dir / "config/bashrc.hyperion.sh", conf_dir / "bashrc.sh")
+
+        # Create or safely update hyperion.env while preserving existing user settings
+        if not env_dst.exists():
+            raw_tpl = (repo_dir / "config/hyperion.env.example").read_text(encoding="utf-8")
+            lines = []
+            for ln in raw_tpl.splitlines():
+                if ln.startswith("HYPERION_USER="):
+                    lines.append(f"HYPERION_USER={format_env_value(operator_name)}")
+                else:
+                    lines.append(ln)
+            with open(env_dst, "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(lines) + "\n")
+        else:
+            existing = read_existing_env(env_dst)
+            raw_lines = env_dst.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if operator_name and existing.get("HYPERION_USER") != operator_name:
+                replaced = False
+                for idx, ln in enumerate(raw_lines):
+                    if ln.startswith("HYPERION_USER="):
+                        raw_lines[idx] = f"HYPERION_USER={format_env_value(operator_name)}"
+                        replaced = True
+                        break
+                if not replaced:
+                    raw_lines.insert(0, f"HYPERION_USER={format_env_value(operator_name)}")
+            # Ensure newer keys exist without overwriting existing ones
+            defaults = {
+                "HYPERION_NET_PROBE": "1",
+            }
+            for dk, dv in defaults.items():
+                if dk not in existing:
+                    raw_lines.append(f"{dk}={dv}")
+            with open(env_dst, "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(raw_lines) + "\n")
+
+        if not ws_dst.exists():
+            ws_dst.touch()
+
+        meta = {
+            "version": VERSION,
+            "repo_dir": str(repo_dir),
+            "platform": platform_id,
+            "wsl_label": wsl_label,
+            "installed_at": datetime.datetime.now().isoformat(),
+            "backup_dir": str(backup_dir),
+        }
+        with open(meta_dst, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(meta, f, indent=2)
+            f.write("\n")
+
+    update_cb("wiring ~/.bashrc hook...")
+    patch_shell_rc(
+        bashrc_path,
+        '[ -f "$HOME/.config/hyperion/bashrc.sh" ] && source "$HOME/.config/hyperion/bashrc.sh"',
+        dry_run=ui.dry_run,
+    )
+
+    detail = f"{len(bin_files)} binaries + configs"
+    if backed_up:
+        detail += f" (backed up {', '.join(backed_up)})"
+    return detail
+
+
+def run_smoke_test(ui, repo_dir, update_cb):
+    update_cb("verifying Python modules & binaries...")
+    if ui.dry_run:
+        return "dry-run checks passed"
+    local_bin = Path.home() / ".local/bin"
+    for script in ("hyperion-top.py", "hyperion-boot.py"):
+        target = local_bin / script
+        res = subprocess.run([sys.executable, "-m", "py_compile", str(target)], capture_output=True, text=True)
+        if res.returncode != 0:
+            raise InstallError(f"Syntax error in {script}: {res.stderr.strip()}")
+    if not os.access(local_bin / "tmux-clip", os.X_OK):
+        raise InstallError("tmux-clip was not installed as executable in ~/.local/bin/tmux-clip")
+    if not shutil.which("tmux"):
+        raise StepWarning("tmux not found on PATH; HUD will fall back to boot-only mode")
+    return "all entrypoints verified"
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description="Hyperion TUI Installer")
+    p.add_argument("--repo-dir", required=True, help="Path to Hyperion repository root")
+    p.add_argument("--quick", "-y", "--yes", dest="quick", action="store_true", help="Non-interactive install with defaults")
+    p.add_argument("--dry-run", action="store_true", help="Preview installation steps without modifying files")
+    p.add_argument("--user", dest="operator", default="", help="Operator display name for HUD header")
+    p.add_argument(
+        "--target",
+        choices=("auto", "wsl3", "wsl2", "wsl1", "linux"),
+        default="auto",
+        help="Target environment profile (default: auto; WSL 3 is the primary WSL profile)",
+    )
+    p.add_argument("--no-font", action="store_true", help="Skip Nerd Font installation")
+    p.add_argument("--no-terminal", action="store_true", help="Skip terminal theme & wallpaper setup")
+    p.add_argument("--no-launch", action="store_true", help="Do not prompt to launch Hyperion after install")
+    return p.parse_args()
+
+
+def main():
+    args = parse_args()
+    repo_dir = Path(args.repo_dir).resolve()
+    home = Path.home()
+    conf_dir = home / ".config/hyperion"
+    local_bin = home / ".local/bin"
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_dir = conf_dir / "backups" / ts
+    log_path = (
+        Path(tempfile.gettempdir()) / f"hyperion-install-{ts}.log"
+        if args.dry_run
+        else conf_dir / "logs" / f"install-{ts}.log"
+    )
+
+    ui = InstallerUI(log_path, dry_run=args.dry_run)
+    ui.banner()
+
+    wsl_info = detect_wsl_info()
+    if args.target == "auto":
+        wsl_env = wsl_info["is_wsl"]
+        platform_id = f"wsl{wsl_info['major']}" if wsl_env else "linux"
+        wsl_label = f"WSL {wsl_info['major']}" if wsl_env else "Native Linux"
+        env_badge = wsl_info["label"] if wsl_env else "Native Linux"
+    elif args.target == "linux":
+        wsl_env = False
+        platform_id = "linux"
+        wsl_label = "Native Linux"
+        env_badge = "Native Linux"
+    else:
+        wsl_env = True
+        platform_id = args.target
+        major_num = args.target[-1]
+        wsl_label = f"WSL {major_num}"
+        env_badge = f"WSL {major_num}" + (f" ({wsl_info['version']})" if wsl_info["version"] else "")
+
+    os_name = detect_os_pretty()
+    pkg_mgr = detect_pkg_manager()
+    term_name = detect_terminal_name()
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    user_shell = os.path.basename(os.environ.get("SHELL", "bash"))
+    win_paths = get_windows_paths() if wsl_env else None
+
+    env_display = f"{os_name} · {env_badge}"
+    if wsl_env and wsl_info["has_wslc"]:
+        env_display += " · wslc"
+
+    ui.info_grid([
+        ("Environment", env_display),
+        ("Runtime", f"Python {py_ver} · {user_shell} · {pkg_mgr or 'manual pkg'}"),
+        ("Terminal", term_name),
+    ])
+
+    if user_shell != "bash":
+        print(
+            f"  {AMB}!{RST} {DIM}Detected login shell '{user_shell}'. Hyperion shell hooks currently target Bash (~/.bashrc).{RST}\n"
+        )
+
+    # Minimalist, professional prompts
+    existing_env = read_existing_env(conf_dir / "hyperion.env")
+    default_user = args.operator or existing_env.get("HYPERION_USER") or os.environ.get("USER") or getpass.getuser() or "USER"
+
+    configure_visual = not args.no_terminal
+    install_font = not args.no_font
+
+    interactive = (not args.quick) and sys.stdin.isatty()
+    if interactive:
+        ui.section("Setup")
+        operator_name = ui.prompt_text("Operator name (e.g. Kyle)", default=default_user)
+        if wsl_env and configure_visual:
+            configure_visual = ui.prompt_yes_no(
+                f"Configure Windows Terminal for {wsl_label} (Hyperion Carbon theme, wallpaper & Nerd Font)?",
+                default=True,
+            )
+            install_font = configure_visual and (not args.no_font)
+        elif (not wsl_env) and install_font:
+            install_font = ui.prompt_yes_no(
+                "Install JetBrainsMonoNL Nerd Font (~/.local/share/fonts)?",
+                default=True,
+            )
+        print()
+    else:
+        operator_name = default_user
+
+    required_pkgs, optional_pkgs = collect_missing_packages(pkg_mgr, wsl_env)
+    ensure_sudo_cached(pkg_mgr, required_pkgs + optional_pkgs, args.quick, args.dry_run)
+
+    ui.section("Installing")
+    ok = True
+    ok = ok and ui.run_step(
+        "Core packages",
+        lambda cb: install_os_packages(ui, pkg_mgr, required_pkgs, optional_pkgs, cb),
+    )
+    ok = ok and ui.run_step(
+        "Starship prompt",
+        lambda cb: install_starship(ui, local_bin, cb),
+    )
+    if install_font:
+        ui.run_step(
+            "JetBrainsMono Nerd Font",
+            lambda cb: install_nerd_font(ui, wsl_env, win_paths, cb),
+        )
+    if configure_visual:
+        if wsl_env:
+            ui.run_step(
+                "Windows Terminal",
+                lambda cb: configure_windows_terminal(ui, repo_dir, win_paths, backup_dir, cb),
+            )
+        else:
+            ui.run_step(
+                "Terminal themes",
+                lambda cb: export_linux_terminal_themes(ui, conf_dir, repo_dir, cb),
+            )
+
+    ok = ok and ui.run_step(
+        "Hyperion runtime & HWS",
+        lambda cb: install_core_files(ui, repo_dir, operator_name, platform_id, wsl_label, backup_dir, cb),
+    )
+    ok = ok and ui.run_step(
+        "Verification",
+        lambda cb: run_smoke_test(ui, repo_dir, cb),
+    )
+
+    print()
+    if not ok:
+        print(f"  {RED}✗ Installation finished with errors.{RST} See log: {DIM}{log_path}{RST}\n")
+        return 1
+
+    # Summary Card
+    w = term_width()
+    inner = w - 2
+    status_hdr = "DRY-RUN COMPLETE" if args.dry_run else "HYPERION READY"
+    pad = max(1, inner - len(status_hdr) - 3)
+    print(f"{BDR}┌─{RST} {GRN}{status_hdr}{RST} {BDR}{'─' * pad}┐{RST}")
+    summary_rows = [
+        f"Operator     {WHT}{operator_name}{RST}",
+        f"Commands     {BLU}hyperion doctor{RST}  ·  {BLU}hyperion reload{RST}  ·  {BLU}hws help{RST}",
+        f"Shortcut     {WHT}Alt + Z{RST} {DIM}toggle fullscreen workspace (hide/show HUD){RST}",
+        f"Uninstall    {DIM}hyperion uninstall{RST}",
+    ]
+    if not args.dry_run:
+        summary_rows.append(f"Backups      {DIM}{backup_dir}{RST}")
+    if wsl_env and configure_visual:
+        summary_rows.append(f"Note         {AMB}Restart Windows Terminal once so font & theme apply.{RST}")
+    for row in summary_rows:
+        plain_len = len(re.sub(r"\x1b\[[0-9;]*m", "", row))
+        sp = max(0, inner - 2 - plain_len)
+        print(f"{BDR}│{RST}  {row}{' ' * sp}{BDR}│{RST}")
+    print(f"{BDR}└{'─' * inner}┘{RST}\n")
+
+    if interactive and not args.dry_run and not args.no_launch and not os.environ.get("TMUX"):
+        if ui.prompt_yes_no("Launch Hyperion now?", default=True):
+            return 42  # Signal wrapper install.sh to exec hyperion-launch.sh
+
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print(f"\n  {AMB}!{RST} {DIM}Installation cancelled by user.{RST}\n")
+        sys.exit(130)

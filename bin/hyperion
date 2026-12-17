@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+"""Hyperion unified CLI (launch, reload, doctor, config, hud, update, uninstall)."""
+
+import base64
+import json
+import os
+import platform
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import urllib.parse
+from pathlib import Path
+
+VERSION = "1.1.0"
+HOME = Path.home()
+CONF_DIR = HOME / ".config/hyperion"
+ENV_FILE = CONF_DIR / "hyperion.env"
+WS_FILE = CONF_DIR / "workspaces.conf"
+META_FILE = CONF_DIR / "install.meta"
+LOCAL_BIN = HOME / ".local/bin"
+
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+BDR = "\033[38;2;48;54;61m" if USE_COLOR else ""
+DIM = "\033[38;2;110;118;129m" if USE_COLOR else ""
+SLV = "\033[38;2;177;186;196m" if USE_COLOR else ""
+WHT = "\033[1;38;2;240;246;252m" if USE_COLOR else ""
+BLU = "\033[38;2;108;182;255m" if USE_COLOR else ""
+GRN = "\033[38;2;86;211;100m" if USE_COLOR else ""
+AMB = "\033[38;2;227;179;65m" if USE_COLOR else ""
+RED = "\033[38;2;248;81;73m" if USE_COLOR else ""
+RST = "\033[0m" if USE_COLOR else ""
+
+HUD_RESPAWN_CMD = (
+    'bash -c \'unset HYPERION_USER HYPERION_TITLE HYPERION_SUBTITLE '
+    'HYPERION_LAB_NAME HYPERION_NET_PROBE; '
+    'set -a; [ -f "$HOME/.config/hyperion/hyperion.env" ] && '
+    'source "$HOME/.config/hyperion/hyperion.env"; set +a; '
+    'exec python3 "$HOME/.local/bin/hyperion-top.py"\''
+)
+
+
+def is_wsl():
+    if (
+        os.environ.get("WSL_DISTRO_NAME")
+        or os.environ.get("WSL_INTEROP")
+        or os.path.exists("/proc/sys/fs/binfmt_misc/WSLInterop")
+    ):
+        return True
+    try:
+        return "microsoft" in platform.release().lower()
+    except Exception:
+        return False
+
+
+def detect_wsl_info():
+    if not is_wsl():
+        return {"is_wsl": False, "major": 0, "version": "", "label": "Native Linux", "has_wslc": False}
+
+    has_wslc = bool(
+        shutil.which("wslc.exe")
+        or shutil.which("container.exe")
+        or os.path.exists("/mnt/c/Windows/System32/wslc.exe")
+    )
+    wsl_bin = shutil.which("wsl.exe") or ("/mnt/c/Windows/System32/wsl.exe" if os.path.exists("/mnt/c/Windows/System32/wsl.exe") else None)
+    major = 0
+    ver_str = ""
+    if wsl_bin:
+        try:
+            res = subprocess.run([wsl_bin, "--version"], capture_output=True, timeout=3)
+            raw = res.stdout or b""
+            if raw:
+                text = raw.decode("utf-16-le", errors="ignore") if b"\x00" in raw else raw.decode("utf-8", errors="ignore")
+                text = text.lstrip("\ufeff")
+                for line in text.splitlines():
+                    m = re.search(r"\b(\d+)\.(\d+)(?:\.(\d+))?", line)
+                    if m:
+                        major = int(m.group(1))
+                        ver_str = m.group(0)
+                        break
+        except Exception:
+            pass
+
+    if major == 0:
+        if has_wslc:
+            major = 3
+        elif not os.environ.get("WSL_INTEROP") and "Microsoft" in platform.release() and "standard" not in platform.release().lower():
+            major = 1
+        else:
+            major = 3
+
+    label = f"WSL {major}" + (f" ({ver_str})" if ver_str else "")
+    return {"is_wsl": True, "major": major, "version": ver_str, "label": label, "has_wslc": has_wslc}
+
+
+def parse_env_file(path):
+    vals = {}
+    if not path.exists():
+        return vals
+    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+            v = v[1:-1]
+        vals[k] = v
+    return vals
+
+
+def format_env_value(val):
+    if re.fullmatch(r"[A-Za-z0-9_./:-]+", val):
+        return val
+    escaped = val.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
+    return f'"{escaped}"'
+
+
+def set_env_key(key, val):
+    CONF_DIR.mkdir(parents=True, exist_ok=True)
+    lines = ENV_FILE.read_text(encoding="utf-8", errors="ignore").splitlines() if ENV_FILE.exists() else []
+    rendered = f"{key}={format_env_value(val)}"
+    found = False
+    for idx, ln in enumerate(lines):
+        if ln.startswith(f"{key}="):
+            lines[idx] = rendered
+            found = True
+            break
+    if not found:
+        lines.append(rendered)
+    with open(ENV_FILE, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def parse_ollama_endpoint(env_map):
+    raw = (os.environ.get("OLLAMA_HOST") or env_map.get("OLLAMA_HOST") or "http://127.0.0.1:11434").strip()
+    if not raw:
+        return "127.0.0.1", 11434
+    if "://" not in raw:
+        raw = "http://" + raw
+    parsed = urllib.parse.urlparse(raw)
+    host = parsed.hostname or "127.0.0.1"
+    if host in ("0.0.0.0", "::", "*"):
+        host = "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 11434)
+    return host, port
+
+
+def probe_tcp(host, port, timeout=0.25):
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            s.connect((host, port))
+            return True
+    except Exception:
+        return False
+
+
+def find_hud_pane():
+    if not os.environ.get("TMUX"):
+        return None
+    try:
+        out = subprocess.check_output(
+            ["tmux", "list-panes", "-F", "#{pane_id} #{@is_hud}"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == "1":
+                return parts[0]
+    except Exception:
+        pass
+    return None
+
+
+def cmd_reload():
+    if not os.environ.get("TMUX"):
+        print(f"{AMB}[hyperion]{RST} Not inside an active Hyperion tmux session.")
+        return 1
+    pane = find_hud_pane()
+    if not pane:
+        print(f"{AMB}[hyperion]{RST} HUD pane not found in current tmux window.")
+        return 1
+    res = subprocess.run(["tmux", "respawn-pane", "-k", "-t", pane, HUD_RESPAWN_CMD])
+    if res.returncode == 0:
+        print(f"{GRN}[hyperion]{RST} HUD reloaded with latest hyperion.env.")
+        return 0
+    return res.returncode
+
+
+def cmd_hud(args):
+    action = args[0] if args else "toggle"
+    if action == "toggle":
+        if not os.environ.get("TMUX"):
+            print(f"{AMB}[hyperion]{RST} Not inside an active Hyperion tmux session.")
+            return 1
+        pane = find_hud_pane()
+        cur = subprocess.check_output(
+            ["tmux", "display-message", "-p", "#{pane_id}"], text=True
+        ).strip()
+        if pane and cur == pane:
+            subprocess.run(["tmux", "select-pane", "-D"], check=False)
+        return subprocess.run(["tmux", "resize-pane", "-Z"]).returncode
+    if action in ("on", "off"):
+        val = "1" if action == "on" else "0"
+        set_env_key("HYPERION_HUD_ENABLED", val)
+        print(f"{GRN}[hyperion]{RST} Persistent HUD set to {'ON' if val == '1' else 'OFF'} for new sessions.")
+        return 0
+    print("Usage: hyperion hud [toggle|on|off]")
+    return 1
+
+
+def cmd_config(args):
+    sub = args[0] if args else "list"
+    if sub == "list":
+        if not ENV_FILE.exists():
+            print(f"{DIM}(No config file at {ENV_FILE}){RST}")
+            return 0
+        print(f"\n{WHT}HYPERION CONFIG{RST} {DIM}({ENV_FILE}){RST}")
+        print(f"{BDR}{'─' * 56}{RST}")
+        for k, v in parse_env_file(ENV_FILE).items():
+            # Never print tokens/secrets if user added custom keys
+            if re.search(r"(TOKEN|SECRET|KEY|PASS)", k, re.IGNORECASE):
+                print(f"  {BLU}{k:<24}{RST} {DIM}<redacted>{RST}")
+            else:
+                print(f"  {BLU}{k:<24}{RST} {SLV}{v}{RST}")
+        print()
+        return 0
+    if sub == "get" and len(args) >= 2:
+        vals = parse_env_file(ENV_FILE)
+        key = args[1]
+        if key in vals:
+            print(vals[key])
+            return 0
+        return 1
+    if sub == "set" and len(args) >= 3:
+        key = args[1]
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
+            print(f"{RED}[ERROR]{RST} Invalid config key: {key}")
+            return 1
+        val = " ".join(args[2:])
+        set_env_key(key, val)
+        print(f"{GRN}[OK]{RST} {key}={val}")
+        if os.environ.get("TMUX") and find_hud_pane():
+            cmd_reload()
+        return 0
+    if sub == "edit":
+        editor = os.environ.get("EDITOR") or shutil.which("nano") or shutil.which("vi") or "vi"
+        return subprocess.run([editor, str(ENV_FILE)]).returncode
+    print("Usage: hyperion config [list | get <KEY> | set <KEY> <VALUE> | edit]")
+    return 1
+
+
+def check_nerd_font(wsl_env):
+    if wsl_env:
+        ps = shutil.which("powershell.exe") or "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+        if os.path.exists(ps):
+            script = "[Environment]::GetFolderPath('LocalApplicationData')"
+            enc = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+            try:
+                res = subprocess.run(
+                    [ps, "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+                    capture_output=True, text=True, timeout=8,
+                )
+                local_win = res.stdout.strip().splitlines()[-1] if res.returncode == 0 and res.stdout.strip() else ""
+                if local_win and shutil.which("wslpath"):
+                    local_wsl = subprocess.check_output(["wslpath", "-u", local_win], text=True).strip()
+                    for d in (Path(local_wsl) / "Microsoft/Windows/Fonts", Path("/mnt/c/Windows/Fonts")):
+                        if d.exists() and any("jetbrainsmono" in f.name.lower() for f in d.glob("*.ttf")):
+                            return True, "JetBrainsMono Nerd Font (Windows)"
+            except Exception:
+                pass
+        return False, "not detected in Windows Fonts"
+
+    font_dir = HOME / ".local/share/fonts"
+    if font_dir.exists() and any("jetbrainsmono" in p.name.lower() for p in font_dir.rglob("*.ttf")):
+        return True, "JetBrainsMono Nerd Font (~/.local/share/fonts)"
+    if shutil.which("fc-list"):
+        try:
+            out = subprocess.check_output(["fc-list", ":family"], text=True, stderr=subprocess.DEVNULL)
+            if "JetBrainsMono" in out:
+                return True, "JetBrainsMono (fontconfig)"
+        except Exception:
+            pass
+    return False, "not detected (icons may render as boxes)"
+
+
+def cmd_doctor():
+    wsl_info = detect_wsl_info()
+    wsl_env = wsl_info["is_wsl"]
+    env_map = parse_env_file(ENV_FILE)
+    cols, rows = shutil.get_terminal_size((80, 24))
+
+    print(f"\n{WHT}HYPERION DOCTOR{RST} {DIM}v{VERSION}{RST}")
+    print(f"{BDR}{'─' * 62}{RST}")
+
+    issues = 0
+
+    def report(level, name, detail):
+        nonlocal issues
+        if level == "ok":
+            icon = f"{GRN}✓{RST}"
+        elif level == "warn":
+            icon = f"{AMB}!{RST}"
+        else:
+            icon = f"{RED}✗{RST}"
+            issues += 1
+        print(f"  {icon} {SLV}{name:<22}{RST} {DIM}{detail}{RST}")
+
+    # 0. Platform & WSL generation
+    plat_detail = wsl_info["label"]
+    if wsl_env and wsl_info["major"] == 3:
+        plat_detail += " · primary target"
+    elif wsl_env:
+        plat_detail += " · compatible mode"
+    report("ok", "Platform", plat_detail)
+    if wsl_env and wsl_info["major"] >= 3:
+        report("ok" if wsl_info["has_wslc"] else "warn", "WSL 3 Containers", "wslc available" if wsl_info["has_wslc"] else "wslc.exe not on PATH")
+
+    # 1. Python
+    py_v = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    report("ok" if sys.version_info >= (3, 8) else "err", "Python", f"v{py_v} ({sys.executable})")
+
+    # 2. Core binaries
+    for tool, required in (("tmux", True), ("starship", True), ("lsd", False), ("tree", False)):
+        path = shutil.which(tool)
+        if path:
+            report("ok", tool, path)
+        else:
+            report("err" if required else "warn", tool, "missing")
+    bat_bin = shutil.which("bat") or shutil.which("batcat")
+    report("ok" if bat_bin else "warn", "bat", bat_bin or "missing (optional)")
+
+    # 3. Clipboard
+    if wsl_env:
+        clip = shutil.which("clip.exe") or ("/mnt/c/Windows/System32/clip.exe" if os.path.exists("/mnt/c/Windows/System32/clip.exe") else None)
+        wrapper = LOCAL_BIN / "tmux-clip"
+        wrapper_ok = wrapper.is_file() and os.access(wrapper, os.X_OK)
+        if clip and wrapper_ok:
+            report("ok", f"Clipboard (WSL {wsl_info['major']})", f"{wrapper} (UTF-16) -> {clip}")
+        elif clip:
+            report("warn", f"Clipboard (WSL {wsl_info['major']})", f"{clip} (tmux-clip UTF-16 wrapper missing; run ./install.sh)")
+        else:
+            report("warn", f"Clipboard (WSL {wsl_info['major']})", "clip.exe unavailable")
+    else:
+        clip = shutil.which("wl-copy") or shutil.which("xclip")
+        report("ok" if clip else "warn", "Clipboard (Linux)", clip or "install wl-clipboard or xclip")
+
+    # 4. Terminal & Color
+    cterm = os.environ.get("COLORTERM", "")
+    tc_ok = cterm.lower() in ("truecolor", "24bit") or bool(os.environ.get("WT_SESSION"))
+    report("ok" if tc_ok else "warn", "TrueColor & Size", f"{cols}x{rows} · COLORTERM={cterm or 'unset'}")
+
+    # 5. Font
+    f_ok, f_msg = check_nerd_font(wsl_env)
+    report("ok" if f_ok else "warn", "Nerd Font", f_msg)
+
+    # 6. Shell hook & config
+    bashrc = HOME / ".bashrc"
+    hook_ok = bashrc.exists() and (
+        "# >>> hyperion initialize >>>" in bashrc.read_text(encoding="utf-8", errors="ignore")
+        or ".config/hyperion/bashrc.sh" in bashrc.read_text(encoding="utf-8", errors="ignore")
+    )
+    report("ok" if hook_ok else "err", "Shell hook (~/.bashrc)", "wired" if hook_ok else "missing — run ./install.sh")
+    report("ok" if ENV_FILE.exists() else "warn", "hyperion.env", str(ENV_FILE) if ENV_FILE.exists() else "missing")
+
+    # 7. Ollama
+    o_host, o_port = parse_ollama_endpoint(env_map)
+    o_up = probe_tcp(o_host, o_port)
+    report("ok" if o_up else "warn", "Ollama endpoint", f"{o_host}:{o_port} ({'ONLINE' if o_up else 'standby'})")
+
+    # 8. Workspaces count
+    if WS_FILE.exists():
+        active = disabled = stale = 0
+        for raw in WS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not raw.strip() or raw.lstrip().startswith("#"):
+                continue
+            parts = raw.split("|")
+            if len(parts) >= 4:
+                if not os.path.isdir(parts[2]):
+                    stale += 1
+                elif parts[3] == "1":
+                    active += 1
+                else:
+                    disabled += 1
+        lvl = "warn" if stale else "ok"
+        report(lvl, "Workspaces (hws)", f"{active} enabled · {disabled} disabled · {stale} stale")
+    else:
+        report("ok", "Workspaces (hws)", "0 registered")
+
+    print(f"{BDR}{'─' * 62}{RST}")
+    if issues == 0:
+        print(f"  {GRN}All critical checks passed.{RST}\n")
+        return 0
+    print(f"  {RED}{issues} critical issue(s) found.{RST}\n")
+    return 1
+
+
+def cmd_update(args):
+    if not META_FILE.exists():
+        print(f"{AMB}[hyperion]{RST} Install metadata not found. Run ./install.sh --quick from your Hyperion repo.")
+        return 1
+    meta = json.loads(META_FILE.read_text(encoding="utf-8"))
+    repo_dir = Path(meta.get("repo_dir", ""))
+    installer = repo_dir / "install.sh"
+    if not installer.exists():
+        print(f"{AMB}[hyperion]{RST} Repo directory not found at {repo_dir}.")
+        return 1
+    if (repo_dir / ".git").exists() and "--no-pull" not in args:
+        print(f"{BLU}[hyperion]{RST} Pulling latest changes in {repo_dir}...")
+        subprocess.run(["git", "-C", str(repo_dir), "pull", "--ff-only"], check=False)
+    return subprocess.run(["bash", str(installer), "--quick", "--no-launch"]).returncode
+
+
+def cmd_uninstall(args):
+    for candidate in (
+        CONF_DIR / "uninstall.sh",
+        (Path(json.loads(META_FILE.read_text(encoding="utf-8")).get("repo_dir", "")) / "uninstall.sh")
+        if META_FILE.exists()
+        else Path(""),
+    ):
+        if candidate.is_file():
+            return subprocess.run(["bash", str(candidate)] + args).returncode
+    print(f"{RED}[ERROR]{RST} uninstall.sh not found. Run ./uninstall.sh from the Hyperion repository.")
+    return 1
+
+
+def cmd_help():
+    print(f"""
+{WHT}HYPERION{RST} {DIM}v{VERSION} — Sovereign Terminal Workspace & Telemetry HUD{RST}
+
+{SLV}Usage:{RST}
+  hyperion launch                  Start a Hyperion tmux session with telemetry HUD
+  hyperion reload                  Reload hyperion.env and hot-restart the top HUD pane
+  hyperion hud [toggle|on|off]     Toggle fullscreen zoom or default HUD auto-launch
+  hyperion config [list|get|set|edit]
+                                   Inspect or update ~/.config/hyperion/hyperion.env
+  hyperion doctor                  Run environment, font, clipboard & Ollama diagnostics
+  hyperion update [--no-pull]      Update Hyperion from its cloned repository
+  hyperion uninstall [--purge]     Cleanly remove Hyperion and restore shell configs
+  hyperion version                 Show version
+""")
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else "help"
+    rest = args[1:]
+
+    if cmd in ("help", "-h", "--help"):
+        return cmd_help()
+    if cmd in ("version", "-v", "--version"):
+        print(f"hyperion {VERSION}")
+        return 0
+    if cmd == "launch":
+        launcher = LOCAL_BIN / "hyperion-launch.sh"
+        if launcher.is_file():
+            os.execv(str(launcher), [str(launcher)] + rest)
+        print(f"{RED}[ERROR]{RST} {launcher} not found.")
+        return 1
+    if cmd == "reload":
+        return cmd_reload()
+    if cmd == "hud":
+        return cmd_hud(rest)
+    if cmd == "config":
+        return cmd_config(rest)
+    if cmd == "doctor":
+        return cmd_doctor()
+    if cmd == "update":
+        return cmd_update(rest)
+    if cmd == "uninstall":
+        return cmd_uninstall(rest)
+
+    print(f"{AMB}[hyperion]{RST} Unknown command: '{cmd}'. Run 'hyperion help'.")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

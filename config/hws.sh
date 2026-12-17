@@ -40,7 +40,7 @@ _hws_valid_name() {
     local n="$1"
     [[ "$n" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]] || return 1
     case "$n" in
-        hws|cd|ls|ll|la|rm|mv|cp|cat|git|sudo|exit|clear|tmux|ssh|python|python3|bash|sh)
+        hws|hyperion|cd|ls|ll|la|rm|mv|cp|cat|git|sudo|exit|clear|tmux|ssh|python|python3|bash|sh|uv)
             return 1 ;;
     esac
     return 0
@@ -64,7 +64,11 @@ _hws_norm_mask() {
     printf '%s\n' "$m"
 }
 
-# Sinkronkan shortcut command langsung di shell aktif (0ms overhead)
+_hws_refresh_prompt() {
+    declare -F _hyperion_pwd_hook >/dev/null 2>&1 && _hyperion_pwd_hook
+}
+
+# Register workspace shortcut functions in the active shell (0ms overhead)
 _hws_sync_commands() {
     _hws_ensure_files
     local old_cmd
@@ -73,9 +77,10 @@ _hws_sync_commands() {
     done
     _HWS_REGISTERED_CMDS=""
 
-    local w_name w_mask w_path w_en
-    while IFS='|' read -r w_name w_mask w_path w_en; do
-        [[ -z "$w_name" || "$w_name" == \#* ]] && continue
+    local raw_line w_name w_mask w_path w_en
+    while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+        [[ -z "$raw_line" || "$raw_line" == \#* ]] && continue
+        IFS='|' read -r w_name w_mask w_path w_en <<< "$raw_line"
         _hws_valid_name "$w_name" || continue
         if [ "${HYPERION_WS_ENABLED:-1}" = "1" ] && [ "$w_en" = "1" ]; then
             unalias "$w_name" 2>/dev/null || true
@@ -88,13 +93,14 @@ _hws_sync_commands() {
     done < "$HWS_REG_FILE"
 }
 
-# Deteksi apakah suatu path terikat oleh workspace di registry
+# Detect whether a filesystem path is bound to a registered workspace
 _hws_detect_path() {
     local target="$1"
     local best_name="" best_mask="" best_path="" best_en="" best_len=0
-    local w_name w_mask w_path w_en
-    while IFS='|' read -r w_name w_mask w_path w_en; do
-        [[ -z "$w_name" || "$w_name" == \#* ]] && continue
+    local raw_line w_name w_mask w_path w_en
+    while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+        [[ -z "$raw_line" || "$raw_line" == \#* ]] && continue
+        IFS='|' read -r w_name w_mask w_path w_en <<< "$raw_line"
         if [ "$target" = "$w_path" ] || [[ "$target" == "$w_path/"* ]]; then
             if [ "${#w_path}" -gt "$best_len" ]; then
                 best_name="$w_name"
@@ -132,22 +138,23 @@ hws() {
             if cur_hit=$(_hws_detect_path "$PWD"); then
                 IFS='|' read -r cn cm cp ce <<< "$cur_hit"
                 if [ "$ce" = "1" ]; then
-                    printf '%sCurrent Dir:%s Terikat ke workspace aktif %s%s%s (%s%s%s)\n' \
+                    printf '%sCurrent Dir:%s Bound to active workspace %s%s%s (%s%s%s)\n' \
                         "$_HWS_C_DIM" "$_HWS_C_RST" "$_HWS_C_WHT" "$cn" "$_HWS_C_RST" "$_HWS_C_BLU" "$cm" "$_HWS_C_RST"
                 else
-                    printf '%sCurrent Dir:%s Terdaftar di %s%s%s (status: OFF)\n' \
+                    printf '%sCurrent Dir:%s Registered under %s%s%s (status: OFF)\n' \
                         "$_HWS_C_DIM" "$_HWS_C_RST" "$_HWS_C_WHT" "$cn" "$_HWS_C_RST"
                 fi
             else
-                printf '%sCurrent Dir:%s Tidak terikat workspace HWS mana pun.\n' "$_HWS_C_DIM" "$_HWS_C_RST"
+                printf '%sCurrent Dir:%s Not bound to any HWS workspace.\n' "$_HWS_C_DIM" "$_HWS_C_RST"
             fi
 
             printf '\n%s%-16s %-18s %-14s %s%s\n' "$_HWS_C_DIM" "COMMAND" "MASK" "STATUS" "DIRECTORY" "$_HWS_C_RST"
             printf '%s------------------------------------------------------------------------------%s\n' "$_HWS_C_DIM" "$_HWS_C_RST"
 
-            local count=0 stale=0 w_name w_mask w_path w_en st_txt
-            while IFS='|' read -r w_name w_mask w_path w_en; do
-                [[ -z "$w_name" || "$w_name" == \#* ]] && continue
+            local count=0 stale=0 raw_line w_name w_mask w_path w_en st_txt
+            while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+                [[ -z "$raw_line" || "$raw_line" == \#* ]] && continue
+                IFS='|' read -r w_name w_mask w_path w_en <<< "$raw_line"
                 count=$((count + 1))
                 if [ ! -d "$w_path" ]; then
                     st_txt="${_HWS_C_RED}STALE/MISSING${_HWS_C_RST}"
@@ -163,10 +170,10 @@ hws() {
             done < "$HWS_REG_FILE"
 
             if [ "$count" -eq 0 ]; then
-                printf '%s(Belum ada workspace. Tambah dengan: hws add <nama> <path> [mask])%s\n' "$_HWS_C_DIM" "$_HWS_C_RST"
+                printf '%s(No workspaces yet. Add one with: hws add <name> <path> [mask])%s\n' "$_HWS_C_DIM" "$_HWS_C_RST"
             fi
             if [ "$stale" -gt 0 ]; then
-                printf '\n%s[!] Ditemukan %d direktori hilang (STALE). Jalankan "hws prune" untuk membersihkan.%s\n' \
+                printf '\n%s[!] Found %d missing director(y/ies) (STALE). Run "hws prune" to clean up.%s\n' \
                     "$_HWS_C_AMB" "$stale" "$_HWS_C_RST"
             fi
             printf '\n'
@@ -179,7 +186,7 @@ hws() {
             if hit=$(_hws_detect_path "$target"); then
                 IFS='|' read -r wn wm wp we <<< "$hit"
                 if [ "$we" = "1" ]; then
-                    printf '%s[DETECTED - ACTIVE]%s %s\n  Workspace : %s%s%s\n  Mask      : %s%s%s\n  Root Path : %s\n  Tip       : Ketik %shws disable %s%s atau %shws rm %s%s jika tidak diperlukan lagi.\n' \
+                    printf '%s[DETECTED - ACTIVE]%s %s\n  Workspace : %s%s%s\n  Mask      : %s%s%s\n  Root Path : %s\n  Tip       : Run %shws disable %s%s or %shws rm %s%s to unbind.\n' \
                         "$_HWS_C_AMB" "$_HWS_C_RST" "$target" \
                         "$_HWS_C_WHT" "$wn" "$_HWS_C_RST" \
                         "$_HWS_C_BLU" "$wm" "$_HWS_C_RST" \
@@ -187,66 +194,74 @@ hws() {
                         "$_HWS_C_WHT" "$wn" "$_HWS_C_RST" \
                         "$_HWS_C_WHT" "$wn" "$_HWS_C_RST"
                 else
-                    printf '%s[DETECTED - DISABLED]%s %s terdaftar di "%s" namun sedang nonaktif (OFF).\n' \
+                    printf '%s[DETECTED - DISABLED]%s %s is registered under "%s" (currently OFF).\n' \
                         "$_HWS_C_DIM" "$_HWS_C_RST" "$target" "$wn"
                 fi
             else
-                printf '%s[CLEAN]%s %s tidak terikat workspace HWS mana pun.\n' "$_HWS_C_GRN" "$_HWS_C_RST" "$target"
+                printf '%s[CLEAN]%s %s is not bound to any HWS workspace.\n' "$_HWS_C_GRN" "$_HWS_C_RST" "$target"
             fi
             ;;
 
         add)
-            local name="$1" raw_path="$2" raw_mask="${3:-/$1}"
+            local name="${1:-}" raw_path="${2:-}" raw_mask="${3:-/${1:-}}"
             if [ -z "$name" ] || [ -z "$raw_path" ]; then
-                echo "Usage: hws add <nama_command> <path_direktori> [mask_prompt]"
+                echo "Usage: hws add <command_name> <directory_path> [prompt_mask]"
                 return 1
             fi
             if ! _hws_valid_name "$name"; then
-                echo "[ERROR] Nama '$name' tidak valid atau bentrok dengan command sistem."
+                echo "[ERROR] Name '$name' is invalid or conflicts with a system command."
                 return 1
             fi
             local norm_p norm_m
             norm_p=$(_hws_norm_path "$raw_path")
+            if [[ "$norm_p" == *"|"* ]]; then
+                echo "[ERROR] Directory path cannot contain '|'."
+                return 1
+            fi
             if [ ! -d "$norm_p" ]; then
-                echo "[ERROR] Direktori tidak ditemukan: $norm_p"
+                echo "[ERROR] Directory not found: $norm_p"
                 return 1
             fi
             norm_m=$(_hws_norm_mask "$raw_mask")
+            if [[ "$norm_m" == *"|"* ]]; then
+                echo "[ERROR] Prompt mask cannot contain '|'."
+                return 1
+            fi
 
-            if grep -q "^${name}|" "$HWS_REG_FILE" 2>/dev/null; then
-                echo "[ERROR] Workspace '$name' sudah ada. Gunakan 'hws set-path' atau 'hws rename'."
+            if grep -Fq "${name}|" "$HWS_REG_FILE" 2>/dev/null && grep -q "^${name}|" "$HWS_REG_FILE" 2>/dev/null; then
+                echo "[ERROR] Workspace '$name' already exists. Use 'hws set-path' or 'hws rename'."
                 return 1
             fi
 
             printf '%s|%s|%s|1\n' "$name" "$norm_m" "$norm_p" >> "$HWS_REG_FILE"
             _hws_sync_commands
-            printf '%s[OK]%s Workspace %s%s%s ditambahkan (%s -> %s%s%s).\n' \
+            printf '%s[OK]%s Added workspace %s%s%s (%s -> %s%s%s).\n' \
                 "$_HWS_C_GRN" "$_HWS_C_RST" "$_HWS_C_WHT" "$name" "$_HWS_C_RST" "$norm_p" "$_HWS_C_BLU" "$norm_m" "$_HWS_C_RST"
             ;;
 
         use)
-            local target_name="$1"
+            local target_name="${1:-}"
             if [ -z "$target_name" ]; then
-                echo "Usage: hws use <nama_workspace>"
+                echo "Usage: hws use <workspace_name>"
                 return 1
             fi
             if [ "${HYPERION_WS_ENABLED:-1}" != "1" ]; then
-                echo "[HWS] Fitur sedang OFF secara global. Aktifkan dengan: hws on"
+                echo "[HWS] Globally disabled. Enable with: hws on"
                 return 1
             fi
             local line
-            line=$(grep "^${target_name}|" "$HWS_REG_FILE" | head -n1)
+            line=$(grep "^${target_name}|" "$HWS_REG_FILE" 2>/dev/null | head -n1 || true)
             if [ -z "$line" ]; then
-                echo "[ERROR] Workspace '$target_name' tidak ditemukan."
+                echo "[ERROR] Workspace '$target_name' not found."
                 return 1
             fi
             IFS='|' read -r wn wm wp we <<< "$line"
             if [ "$we" != "1" ]; then
-                echo "[HWS] Workspace '$wn' sedang DISABLED. Aktifkan dengan: hws enable $wn"
+                echo "[HWS] Workspace '$wn' is DISABLED. Enable with: hws enable $wn"
                 return 1
             fi
             if [ ! -d "$wp" ]; then
-                echo "[ERROR] Direktori '$wp' sudah tidak ada! Update dengan 'hws set-path $wn <path>' atau 'hws rm $wn'."
+                echo "[ERROR] Directory '$wp' no longer exists. Update via 'hws set-path $wn <path>' or 'hws rm $wn'."
                 return 1
             fi
             export HWS_ACTIVE_NAME="$wn"
@@ -254,6 +269,7 @@ hws() {
             export HWS_ACTIVE_ROOT="$wp"
             _HWS_LAST_WARN_DIR="$wp"
             cd "$wp" || return 1
+            _hws_refresh_prompt
             ;;
 
         leave|exit)
@@ -262,58 +278,70 @@ hws() {
             if [ "${1:-}" = "--home" ]; then
                 cd "$HOME" || true
             fi
-            printf '%s[HWS]%s Mode cloaking dinonaktifkan untuk sesi ini (kembali ke PS1 normal).\n' "$_HWS_C_DIM" "$_HWS_C_RST"
+            _hws_refresh_prompt
+            printf '%s[HWS]%s Cloak mode deactivated for this session.\n' "$_HWS_C_DIM" "$_HWS_C_RST"
             ;;
 
         enable|disable)
-            local target_name="$1"
+            local target_name="${1:-}"
             local new_state=1
             [ "$cmd" = "disable" ] && new_state=0
             if [ -z "$target_name" ]; then
-                echo "Usage: hws $cmd <nama_workspace>"
+                echo "Usage: hws $cmd <workspace_name>"
                 return 1
             fi
-            local tmp found=0 w_name w_mask w_path w_en
+            local tmp found=0 raw_line w_name w_mask w_path w_en
             tmp=$(mktemp)
-            while IFS='|' read -r w_name w_mask w_path w_en; do
+            while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+                if [[ -z "$raw_line" || "$raw_line" == \#* ]]; then
+                    printf '%s\n' "$raw_line" >> "$tmp"
+                    continue
+                fi
+                IFS='|' read -r w_name w_mask w_path w_en <<< "$raw_line"
                 if [ "$w_name" = "$target_name" ]; then
                     printf '%s|%s|%s|%s\n' "$w_name" "$w_mask" "$w_path" "$new_state" >> "$tmp"
                     found=1
                 else
-                    printf '%s|%s|%s|%s\n' "$w_name" "$w_mask" "$w_path" "$w_en" >> "$tmp"
+                    printf '%s\n' "$raw_line" >> "$tmp"
                 fi
             done < "$HWS_REG_FILE"
             if [ "$found" -eq 0 ]; then
                 rm -f "$tmp"
-                echo "[ERROR] Workspace '$target_name' tidak ditemukan."
+                echo "[ERROR] Workspace '$target_name' not found."
                 return 1
             fi
             mv "$tmp" "$HWS_REG_FILE"
             if [ "$new_state" -eq 0 ] && [ "${HWS_ACTIVE_NAME:-}" = "$target_name" ]; then
                 unset HWS_ACTIVE_NAME HWS_ACTIVE_MASK HWS_ACTIVE_ROOT
+                _hws_refresh_prompt
             fi
             _hws_sync_commands
-            printf '%s[OK]%s Workspace %s%s%s sekarang %s.\n' \
+            printf '%s[OK]%s Workspace %s%s%s is now %s.\n' \
                 "$_HWS_C_GRN" "$_HWS_C_RST" "$_HWS_C_WHT" "$target_name" "$_HWS_C_RST" "$([ "$new_state" -eq 1 ] && echo ENABLED || echo DISABLED)"
             ;;
 
         rename)
-            local old_n="$1" new_n="$2" new_m="$3"
+            local old_n="${1:-}" new_n="${2:-}" new_m="${3:-}"
             if [ -z "$old_n" ] || [ -z "$new_n" ]; then
-                echo "Usage: hws rename <nama_lama> <nama_baru> [mask_baru]"
+                echo "Usage: hws rename <old_name> <new_name> [new_mask]"
                 return 1
             fi
             if ! _hws_valid_name "$new_n"; then
-                echo "[ERROR] Nama baru '$new_n' tidak valid atau bentrok dengan command sistem."
+                echo "[ERROR] Name '$new_n' is invalid or conflicts with a system command."
                 return 1
             fi
             if grep -q "^${new_n}|" "$HWS_REG_FILE" 2>/dev/null; then
-                echo "[ERROR] Nama '$new_n' sudah dipakai workspace lain."
+                echo "[ERROR] Workspace '$new_n' already exists."
                 return 1
             fi
-            local tmp found=0 w_name w_mask w_path w_en final_m
+            local tmp found=0 raw_line w_name w_mask w_path w_en final_m
             tmp=$(mktemp)
-            while IFS='|' read -r w_name w_mask w_path w_en; do
+            while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+                if [[ -z "$raw_line" || "$raw_line" == \#* ]]; then
+                    printf '%s\n' "$raw_line" >> "$tmp"
+                    continue
+                fi
+                IFS='|' read -r w_name w_mask w_path w_en <<< "$raw_line"
                 if [ "$w_name" = "$old_n" ]; then
                     final_m="$w_mask"
                     [ -n "$new_m" ] && final_m=$(_hws_norm_mask "$new_m")
@@ -324,114 +352,142 @@ hws() {
                         export HWS_ACTIVE_MASK="$final_m"
                     fi
                 else
-                    printf '%s|%s|%s|%s\n' "$w_name" "$w_mask" "$w_path" "$w_en" >> "$tmp"
+                    printf '%s\n' "$raw_line" >> "$tmp"
                 fi
             done < "$HWS_REG_FILE"
             if [ "$found" -eq 0 ]; then
                 rm -f "$tmp"
-                echo "[ERROR] Workspace '$old_n' tidak ditemukan."
+                echo "[ERROR] Workspace '$old_n' not found."
                 return 1
             fi
             mv "$tmp" "$HWS_REG_FILE"
             unset -f "$old_n" 2>/dev/null || true
             _hws_sync_commands
-            printf '%s[OK]%s Workspace %s -> %s%s%s berhasil diubah.\n' "$_HWS_C_GRN" "$_HWS_C_RST" "$old_n" "$_HWS_C_WHT" "$new_n" "$_HWS_C_RST"
+            _hws_refresh_prompt
+            printf '%s[OK]%s Renamed workspace %s -> %s%s%s.\n' "$_HWS_C_GRN" "$_HWS_C_RST" "$old_n" "$_HWS_C_WHT" "$new_n" "$_HWS_C_RST"
             ;;
 
         set-path)
-            local target_name="$1" raw_p="$2"
+            local target_name="${1:-}" raw_p="${2:-}"
             if [ -z "$target_name" ] || [ -z "$raw_p" ]; then
-                echo "Usage: hws set-path <nama_workspace> <path_baru>"
+                echo "Usage: hws set-path <workspace_name> <new_path>"
                 return 1
             fi
             local norm_p
             norm_p=$(_hws_norm_path "$raw_p")
-            if [ ! -d "$norm_p" ]; then
-                echo "[ERROR] Direktori tidak ditemukan: $norm_p"
+            if [[ "$norm_p" == *"|"* ]] || [ ! -d "$norm_p" ]; then
+                echo "[ERROR] Invalid or missing directory: $norm_p"
                 return 1
             fi
-            local tmp found=0 w_name w_mask w_path w_en
+            local tmp found=0 raw_line w_name w_mask w_path w_en
             tmp=$(mktemp)
-            while IFS='|' read -r w_name w_mask w_path w_en; do
+            while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+                if [[ -z "$raw_line" || "$raw_line" == \#* ]]; then
+                    printf '%s\n' "$raw_line" >> "$tmp"
+                    continue
+                fi
+                IFS='|' read -r w_name w_mask w_path w_en <<< "$raw_line"
                 if [ "$w_name" = "$target_name" ]; then
                     printf '%s|%s|%s|%s\n' "$w_name" "$w_mask" "$norm_p" "$w_en" >> "$tmp"
                     found=1
                     [ "${HWS_ACTIVE_NAME:-}" = "$target_name" ] && export HWS_ACTIVE_ROOT="$norm_p"
                 else
-                    printf '%s|%s|%s|%s\n' "$w_name" "$w_mask" "$w_path" "$w_en" >> "$tmp"
+                    printf '%s\n' "$raw_line" >> "$tmp"
                 fi
             done < "$HWS_REG_FILE"
             if [ "$found" -eq 0 ]; then
                 rm -f "$tmp"
-                echo "[ERROR] Workspace '$target_name' tidak ditemukan."
+                echo "[ERROR] Workspace '$target_name' not found."
                 return 1
             fi
             mv "$tmp" "$HWS_REG_FILE"
-            printf '%s[OK]%s Path %s%s%s diperbarui ke %s.\n' "$_HWS_C_GRN" "$_HWS_C_RST" "$_HWS_C_WHT" "$target_name" "$_HWS_C_RST" "$norm_p"
+            printf '%s[OK]%s Updated path for %s%s%s -> %s.\n' "$_HWS_C_GRN" "$_HWS_C_RST" "$_HWS_C_WHT" "$target_name" "$_HWS_C_RST" "$norm_p"
             ;;
 
         set-mask)
-            local target_name="$1" raw_m="$2"
+            local target_name="${1:-}" raw_m="${2:-}"
             if [ -z "$target_name" ] || [ -z "$raw_m" ]; then
-                echo "Usage: hws set-mask <nama_workspace> <mask_baru>"
+                echo "Usage: hws set-mask <workspace_name> <new_mask>"
                 return 1
             fi
             local norm_m
             norm_m=$(_hws_norm_mask "$raw_m")
-            local tmp found=0 w_name w_mask w_path w_en
+            if [[ "$norm_m" == *"|"* ]]; then
+                echo "[ERROR] Prompt mask cannot contain '|'."
+                return 1
+            fi
+            local tmp found=0 raw_line w_name w_mask w_path w_en
             tmp=$(mktemp)
-            while IFS='|' read -r w_name w_mask w_path w_en; do
+            while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+                if [[ -z "$raw_line" || "$raw_line" == \#* ]]; then
+                    printf '%s\n' "$raw_line" >> "$tmp"
+                    continue
+                fi
+                IFS='|' read -r w_name w_mask w_path w_en <<< "$raw_line"
                 if [ "$w_name" = "$target_name" ]; then
                     printf '%s|%s|%s|%s\n' "$w_name" "$norm_m" "$w_path" "$w_en" >> "$tmp"
                     found=1
                     [ "${HWS_ACTIVE_NAME:-}" = "$target_name" ] && export HWS_ACTIVE_MASK="$norm_m"
                 else
-                    printf '%s|%s|%s|%s\n' "$w_name" "$w_mask" "$w_path" "$w_en" >> "$tmp"
+                    printf '%s\n' "$raw_line" >> "$tmp"
                 fi
             done < "$HWS_REG_FILE"
             if [ "$found" -eq 0 ]; then
                 rm -f "$tmp"
-                echo "[ERROR] Workspace '$target_name' tidak ditemukan."
+                echo "[ERROR] Workspace '$target_name' not found."
                 return 1
             fi
             mv "$tmp" "$HWS_REG_FILE"
-            printf '%s[OK]%s Mask %s%s%s diperbarui ke %s%s%s.\n' "$_HWS_C_GRN" "$_HWS_C_RST" "$_HWS_C_WHT" "$target_name" "$_HWS_C_RST" "$_HWS_C_BLU" "$norm_m" "$_HWS_C_RST"
+            _hws_refresh_prompt
+            printf '%s[OK]%s Updated mask for %s%s%s -> %s%s%s.\n' "$_HWS_C_GRN" "$_HWS_C_RST" "$_HWS_C_WHT" "$target_name" "$_HWS_C_RST" "$_HWS_C_BLU" "$norm_m" "$_HWS_C_RST"
             ;;
 
         rm|remove|del)
-            local target_name="$1"
+            local target_name="${1:-}"
             if [ -z "$target_name" ]; then
-                echo "Usage: hws rm <nama_workspace>"
+                echo "Usage: hws rm <workspace_name>"
                 return 1
             fi
-            local tmp found=0 w_name w_mask w_path w_en
+            local tmp found=0 raw_line w_name w_mask w_path w_en
             tmp=$(mktemp)
-            while IFS='|' read -r w_name w_mask w_path w_en; do
+            while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+                if [[ -z "$raw_line" || "$raw_line" == \#* ]]; then
+                    printf '%s\n' "$raw_line" >> "$tmp"
+                    continue
+                fi
+                IFS='|' read -r w_name w_mask w_path w_en <<< "$raw_line"
                 if [ "$w_name" = "$target_name" ]; then
                     found=1
                 else
-                    printf '%s|%s|%s|%s\n' "$w_name" "$w_mask" "$w_path" "$w_en" >> "$tmp"
+                    printf '%s\n' "$raw_line" >> "$tmp"
                 fi
             done < "$HWS_REG_FILE"
             if [ "$found" -eq 0 ]; then
                 rm -f "$tmp"
-                echo "[ERROR] Workspace '$target_name' tidak ditemukan."
+                echo "[ERROR] Workspace '$target_name' not found."
                 return 1
             fi
             mv "$tmp" "$HWS_REG_FILE"
             unset -f "$target_name" 2>/dev/null || true
-            [ "${HWS_ACTIVE_NAME:-}" = "$target_name" ] && unset HWS_ACTIVE_NAME HWS_ACTIVE_MASK HWS_ACTIVE_ROOT
+            if [ "${HWS_ACTIVE_NAME:-}" = "$target_name" ]; then
+                unset HWS_ACTIVE_NAME HWS_ACTIVE_MASK HWS_ACTIVE_ROOT
+                _hws_refresh_prompt
+            fi
             _hws_sync_commands
-            printf '%s[OK]%s Workspace %s%s%s dihapus dari registry.\n' "$_HWS_C_GRN" "$_HWS_C_RST" "$_HWS_C_WHT" "$target_name" "$_HWS_C_RST"
+            printf '%s[OK]%s Removed workspace %s%s%s from registry.\n' "$_HWS_C_GRN" "$_HWS_C_RST" "$_HWS_C_WHT" "$target_name" "$_HWS_C_RST"
             ;;
 
         prune)
-            local tmp removed=0 w_name w_mask w_path w_en
+            local tmp removed=0 raw_line w_name w_mask w_path w_en
             tmp=$(mktemp)
-            while IFS='|' read -r w_name w_mask w_path w_en; do
-                [[ -z "$w_name" || "$w_name" == \#* ]] && continue
+            while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+                if [[ -z "$raw_line" || "$raw_line" == \#* ]]; then
+                    printf '%s\n' "$raw_line" >> "$tmp"
+                    continue
+                fi
+                IFS='|' read -r w_name w_mask w_path w_en <<< "$raw_line"
                 if [ -d "$w_path" ]; then
-                    printf '%s|%s|%s|%s\n' "$w_name" "$w_mask" "$w_path" "$w_en" >> "$tmp"
+                    printf '%s\n' "$raw_line" >> "$tmp"
                 else
                     printf '%s[PRUNED]%s %s (%s)\n' "$_HWS_C_AMB" "$_HWS_C_RST" "$w_name" "$w_path"
                     unset -f "$w_name" 2>/dev/null || true
@@ -440,7 +496,7 @@ hws() {
             done < "$HWS_REG_FILE"
             mv "$tmp" "$HWS_REG_FILE"
             _hws_sync_commands
-            [ "$removed" -eq 0 ] && echo "[HWS] Semua direktori workspace valid, tidak ada yang perlu dibersihkan."
+            [ "$removed" -eq 0 ] && echo "[HWS] All workspace directories are valid; nothing to prune."
             ;;
 
         on|off)
@@ -449,35 +505,34 @@ hws() {
             _hws_set_env "HYPERION_WS_ENABLED" "$v"
             [ "$v" -eq 0 ] && unset HWS_ACTIVE_NAME HWS_ACTIVE_MASK HWS_ACTIVE_ROOT
             _hws_sync_commands
-            printf '%s[OK]%s Fitur HWS sekarang %s secara global.\n' "$_HWS_C_GRN" "$_HWS_C_RST" "$([ "$v" -eq 1 ] && echo ON || echo OFF)"
+            _hws_refresh_prompt
+            printf '%s[OK]%s HWS is now globally %s.\n' "$_HWS_C_GRN" "$_HWS_C_RST" "$([ "$v" -eq 1 ] && echo ON || echo OFF)"
             ;;
 
         help|-h|--help)
             cat << 'EOF_HELP'
-Hyperion Workspaces (hws) - Dynamic Project Shortcut, Cloaking & Detector
+Hyperion Workspaces (hws) - Dynamic Project Shortcuts & Path Cloaking
 
-  hws status | ls | audit               Lihat semua workspace, status aktif & folder hilang (STALE)
-  hws check [path]                      Cek apakah direktori sekarang / path tertentu masih terikat hws
-  hws add <nama> <path> [mask]          Tambah workspace baru (contoh: hws add apni ~/proj/apni /apni)
-  hws use <nama>  (atau ketik <nama>)   Masuk ke direktori workspace & aktifkan cloaking prompt
-  hws leave [--home]                    Keluar dari mode cloaking kembali ke PS1 normal
-  hws rename <lama> <baru> [mask_baru]  Ganti nama command & opsional ganti mask prompt
-  hws set-path <nama> <path_baru>       Pindahkan target direktori workspace
-  hws set-mask <nama> <mask_baru>       Ganti prefix samaran di prompt
-  hws enable|disable <nama>             Aktifkan / nonaktifkan workspace tertentu
-  hws rm <nama>                         Hapus workspace dari registry
-  hws prune                             Hapus otomatis semua workspace yang direktorinya sudah hilang
-  hws on | off                          Aktifkan / matikan seluruh fitur HWS secara global
+  hws status | ls | audit               List all workspaces, active status & stale paths
+  hws check [path]                      Check whether current or target path is bound to hws
+  hws add <name> <path> [mask]          Register a workspace (e.g. hws add app ~/proj/app /app)
+  hws use <name>  (or type <name>)      Jump into workspace and enable prompt cloaking
+  hws leave [--home]                    Exit cloak mode and restore standard prompt path
+  hws rename <old> <new> [new_mask]     Rename workspace shortcut and optionally update mask
+  hws set-path <name> <new_path>        Relocate target directory for an existing workspace
+  hws set-mask <name> <new_mask>        Change prompt path mask prefix
+  hws enable|disable <name>             Enable or disable a specific workspace binding
+  hws rm <name>                         Remove workspace from registry
+  hws prune                             Remove entries whose target directories no longer exist
+  hws on | off                          Globally enable or disable HWS
 EOF_HELP
             ;;
 
         *)
-            echo "[HWS] Subcommand tidak dikenal: '$cmd'. Jalankan 'hws help'."
+            echo "[HWS] Unknown subcommand: '$cmd'. Run 'hws help'."
             return 1
             ;;
     esac
 }
-
-exit-c() { hws leave --home; }
 
 _hws_sync_commands

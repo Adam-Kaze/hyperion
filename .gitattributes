@@ -4,7 +4,9 @@
 *.toml text eol=lf
 *.json text eol=lf
 *.md text eol=lf
+bin/hyperion text eol=lf
 bin/hyperion-reload text eol=lf
+bin/tmux-clip text eol=lf
 .githooks/pre-commit text eol=lf
 *.jpg binary
 *.png binary
