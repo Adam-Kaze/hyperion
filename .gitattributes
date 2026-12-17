@@ -3,9 +3,15 @@
 *.py text eol=lf
 *.toml text eol=lf
 *.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
 *.md text eol=lf
+VERSION text eol=lf
+LICENSE text eol=lf
 bin/hyperion text eol=lf
+bin/hyperion-gate text eol=lf
 bin/hyperion-reload text eol=lf
+bin/hyperion-vault text eol=lf
 bin/tmux-clip text eol=lf
 .githooks/pre-commit text eol=lf
 *.jpg binary

@@ -38,14 +38,20 @@ if [ "$YES" -eq 0 ] && [ -t 0 ]; then
     esac
 fi
 
-# 1. Remove installed binaries
+# 1. Lock any mounted project vaults & remove installed binaries
+if [ -x "$LOCAL_BIN/hyperion-vault" ]; then
+    "$LOCAL_BIN/hyperion-vault" lock-all --lazy --quiet || true
+    "$LOCAL_BIN/hyperion-vault" core-lock >/dev/null 2>&1 || true
+fi
 rm -f \
     "$LOCAL_BIN/hyperion" \
     "$LOCAL_BIN/hyperion-boot.py" \
+    "$LOCAL_BIN/hyperion-gate" \
     "$LOCAL_BIN/hyperion-launch.sh" \
     "$LOCAL_BIN/hyperion-paste.sh" \
     "$LOCAL_BIN/hyperion-reload" \
     "$LOCAL_BIN/hyperion-top.py" \
+    "$LOCAL_BIN/hyperion-vault" \
     "$LOCAL_BIN/tmux-clip"
 printf '  %s✓%s Removed binaries from ~/.local/bin\n' "$C_GRN" "$C_RST"
 
@@ -61,11 +67,12 @@ out = []
 i = 0
 while i < len(lines):
     s = lines[i].strip()
-    if s == "# >>> hyperion initialize >>>":
+    if s in ("# >>> hyperion initialize >>>", "# >>> hyperion stealth gate >>>"):
+        end_tag = "# <<< hyperion initialize <<<" if "initialize" in s else "# <<< hyperion stealth gate <<<"
         i += 1
-        while i < len(lines) and lines[i].strip() != "# <<< hyperion initialize <<<":
+        while i < len(lines) and lines[i].strip() != end_tag:
             i += 1
-        if i < len(lines) and lines[i].strip() == "# <<< hyperion initialize <<<":
+        if i < len(lines) and lines[i].strip() == end_tag:
             i += 1
         continue
     if s in ("# === HYPERION WORKSTATION ===", "# === HYPERION PERSISTENT HUD ==="):

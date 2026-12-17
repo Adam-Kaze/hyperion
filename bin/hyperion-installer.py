@@ -10,6 +10,7 @@ import os
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,8 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = "1.1.0"
+DEFAULT_VERSION = "1.0.0"
+VERSION = DEFAULT_VERSION
 NERD_FONT_URL = (
     "https://github.com/ryanoasis/nerd-fonts/releases/latest/download/JetBrainsMono.zip"
 )
@@ -54,6 +56,15 @@ class StepWarning(Exception):
 
 class StepSkipped(Exception):
     pass
+
+
+def read_repo_version(repo_dir):
+    vf = Path(repo_dir) / "VERSION"
+    if vf.is_file():
+        val = vf.read_text(encoding="utf-8", errors="ignore").strip()
+        if val:
+            return val
+    return DEFAULT_VERSION
 
 
 def term_width():
@@ -204,19 +215,21 @@ def get_windows_paths():
         "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
         "$u=[Environment]::GetFolderPath('UserProfile');"
         "$l=[Environment]::GetFolderPath('LocalApplicationData');"
-        "Write-Output \"$u|$l\""
+        "$c=$env:COMPUTERNAME;"
+        "Write-Output \"$u|$l|$c\""
     )
     try:
         res = run_powershell(script, timeout=15)
         if res and res.returncode == 0:
             line = res.stdout.strip().splitlines()[-1]
-            parts = line.split("|", 1)
-            if len(parts) == 2 and parts[0] and parts[1]:
+            parts = line.split("|")
+            if len(parts) >= 2 and parts[0] and parts[1]:
                 return {
                     "user_win": parts[0].strip(),
                     "local_win": parts[1].strip(),
                     "user_wsl": wslpath_to_unix(parts[0].strip()),
                     "local_wsl": wslpath_to_unix(parts[1].strip()),
+                    "computer_name": parts[2].strip() if len(parts) >= 3 else "",
                 }
     except Exception:
         pass
@@ -403,8 +416,8 @@ class InstallerUI:
         rem = max(4, w - len(title) - 5)
         print(f"{BDR}──{RST} {WHT}{title}{RST} {BDR}{'─' * rem}{RST}")
 
-    def prompt_text(self, label, default=""):
-        hint = f" {DIM}[{default}]{RST}" if default else ""
+    def prompt_text(self, label, default="", show_default=True):
+        hint = f" {DIM}[{default}]{RST}" if (default and show_default) else ""
         try:
             ans = input(f"  {BLU}›{RST} {SLV}{label}{RST}{hint}: ").strip()
         except EOFError:
@@ -574,6 +587,10 @@ def collect_missing_packages(pkg_mgr, wsl_env):
         optional.append("bat")
     if not shutil.which("tree"):
         optional.append("tree")
+    if not shutil.which("gocryptfs"):
+        optional.append("gocryptfs")
+        if pkg_mgr == "apk":
+            optional.append("fuse3")
     if not wsl_env:
         if not shutil.which("xclip") and not shutil.which("wl-copy"):
             optional.extend(["xclip", "wl-clipboard"])
@@ -989,7 +1006,7 @@ palette = 15=#F0F6FC
     return f"exported to ~/.config/hyperion/themes{hint}"
 
 
-def install_core_files(ui, repo_dir, operator_name, platform_id, wsl_label, backup_dir, update_cb):
+def install_core_files(ui, repo_dir, operator_name, device_name, platform_id, wsl_label, backup_dir, update_cb):
     home = Path.home()
     local_bin = home / ".local/bin"
     conf_dir = home / ".config/hyperion"
@@ -1029,6 +1046,15 @@ def install_core_files(ui, repo_dir, operator_name, platform_id, wsl_label, back
         shutil.copy2(repo_dir / "config/starship.toml", starship_dst)
         shutil.copy2(repo_dir / "config/hws.sh", conf_dir / "hws.sh")
         shutil.copy2(repo_dir / "config/bashrc.hyperion.sh", conf_dir / "bashrc.sh")
+        ver_file = repo_dir / "VERSION"
+        if ver_file.is_file():
+            shutil.copy2(ver_file, conf_dir / "VERSION")
+        else:
+            with open(conf_dir / "VERSION", "w", encoding="utf-8", newline="\n") as f:
+                f.write(VERSION + "\n")
+        default_bg = repo_dir / "assets/Hyperion-BG.jpg"
+        if default_bg.is_file():
+            shutil.copy2(default_bg, conf_dir / "Hyperion-BG.jpg")
 
         # Create or safely update hyperion.env while preserving existing user settings
         if not env_dst.exists():
@@ -1071,6 +1097,7 @@ def install_core_files(ui, repo_dir, operator_name, platform_id, wsl_label, back
             "repo_dir": str(repo_dir),
             "platform": platform_id,
             "wsl_label": wsl_label,
+            "device_name": device_name,
             "installed_at": datetime.datetime.now().isoformat(),
             "backup_dir": str(backup_dir),
         }
@@ -1096,7 +1123,7 @@ def run_smoke_test(ui, repo_dir, update_cb):
     if ui.dry_run:
         return "dry-run checks passed"
     local_bin = Path.home() / ".local/bin"
-    for script in ("hyperion-top.py", "hyperion-boot.py"):
+    for script in ("hyperion-top.py", "hyperion-boot.py", "hyperion", "hyperion-vault", "hyperion-gate"):
         target = local_bin / script
         res = subprocess.run([sys.executable, "-m", "py_compile", str(target)], capture_output=True, text=True)
         if res.returncode != 0:
@@ -1127,8 +1154,10 @@ def parse_args():
 
 
 def main():
+    global VERSION
     args = parse_args()
     repo_dir = Path(args.repo_dir).resolve()
+    VERSION = read_repo_version(repo_dir)
     home = Path.home()
     conf_dir = home / ".config/hyperion"
     local_bin = home / ".local/bin"
@@ -1167,6 +1196,11 @@ def main():
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     user_shell = os.path.basename(os.environ.get("SHELL", "bash"))
     win_paths = get_windows_paths() if wsl_env else None
+    device_name = (
+        (win_paths or {}).get("computer_name")
+        or socket.gethostname()
+        or "WORKSTATION"
+    ).strip().upper()
 
     env_display = f"{os_name} · {env_badge}"
     if wsl_env and wsl_info["has_wslc"]:
@@ -1193,7 +1227,7 @@ def main():
     interactive = (not args.quick) and sys.stdin.isatty()
     if interactive:
         ui.section("Setup")
-        operator_name = ui.prompt_text("Operator name (e.g. Kyle)", default=default_user)
+        operator_name = ui.prompt_text(f"Operator name (e.g. {default_user})", default=default_user, show_default=False)
         if wsl_env and configure_visual:
             configure_visual = ui.prompt_yes_no(
                 f"Configure Windows Terminal for {wsl_label} (Hyperion Carbon theme, wallpaper & Nerd Font)?",
@@ -1241,7 +1275,7 @@ def main():
 
     ok = ok and ui.run_step(
         "Hyperion runtime & HWS",
-        lambda cb: install_core_files(ui, repo_dir, operator_name, platform_id, wsl_label, backup_dir, cb),
+        lambda cb: install_core_files(ui, repo_dir, operator_name, device_name, platform_id, wsl_label, backup_dir, cb),
     )
     ok = ok and ui.run_step(
         "Verification",
@@ -1260,7 +1294,8 @@ def main():
     pad = max(1, inner - len(status_hdr) - 3)
     print(f"{BDR}┌─{RST} {GRN}{status_hdr}{RST} {BDR}{'─' * pad}┐{RST}")
     summary_rows = [
-        f"Operator     {WHT}{operator_name}{RST}",
+        f"Operator     {WHT}{operator_name}{RST} {DIM}· {device_name} · WORKSTATION{RST}",
+        f"Customize    {BLU}hyperion user{RST}  ·  {BLU}hyperion host{RST}  ·  {BLU}hyperion bg pick{RST}",
         f"Commands     {BLU}hyperion doctor{RST}  ·  {BLU}hyperion reload{RST}  ·  {BLU}hws help{RST}",
         f"Shortcut     {WHT}Alt + Z{RST} {DIM}toggle fullscreen workspace (hide/show HUD){RST}",
         f"Uninstall    {DIM}hyperion uninstall{RST}",

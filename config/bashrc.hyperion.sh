@@ -11,6 +11,64 @@ if [ -f "$HOME/.config/hyperion/hyperion.env" ]; then
     set +a
 fi
 
+if [ -n "${HYPERION_CORE_MOUNT:-}" ] && [ -f "$HYPERION_CORE_MOUNT/hyperion.env" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$HYPERION_CORE_MOUNT/hyperion.env"
+    set +a
+fi
+
+# Stealth mode: exit cleanly into a 100% vanilla Linux shell with 0ms overhead
+if [ "${HYPERION_STEALTH:-0}" = "1" ] && [ "${HYPERION_STEALTH_BYPASS:-0}" != "1" ] && [ "${HYPERION_AUTH_SESSION:-0}" != "1" ]; then
+    return 0
+fi
+
+_hyperion_sync_identity() {
+    local _u="" _h="" _k _v _env_src="$HOME/.config/hyperion/hyperion.env"
+    [ -n "${HYPERION_CORE_MOUNT:-}" ] && [ -f "$HYPERION_CORE_MOUNT/hyperion.env" ] && _env_src="$HYPERION_CORE_MOUNT/hyperion.env"
+    if [ -f "$_env_src" ]; then
+        while IFS='=' read -r _k _v || [ -n "$_k" ]; do
+            case "$_k" in
+                HYPERION_USER)
+                    _v="${_v#\"}"; _v="${_v%\"}"
+                    _v="${_v#\'}"; _v="${_v%\'}"
+                    _u="$_v"
+                    ;;
+                HYPERION_HOST)
+                    _v="${_v#\"}"; _v="${_v%\"}"
+                    _v="${_v#\'}"; _v="${_v%\'}"
+                    _h="$_v"
+                    ;;
+            esac
+        done < "$_env_src"
+    fi
+    export HYPERION_USER="$_u"
+    export HYPERION_HOST="$_h"
+    export HYPERION_PROMPT_USER="${_u:-${USER:-$(id -un 2>/dev/null || echo user)}}"
+    export HYPERION_PROMPT_HOST="${_h:-${HOSTNAME:-$(hostname 2>/dev/null || echo localhost)}}"
+}
+
+_hyperion_sync_identity
+
+# Shell wrapper keeps current shell prompt identity instantly in sync after `hyperion user|host|config`
+hyperion() {
+    local _bin="$HOME/.local/bin/hyperion"
+    if [ -x "$_bin" ]; then
+        "$_bin" "$@"
+    else
+        command hyperion "$@"
+    fi
+    local _rc=$?
+    if [ "$_rc" -eq 0 ]; then
+        case "${1:-}" in
+            user|host|config)
+                _hyperion_sync_identity
+                ;;
+        esac
+    fi
+    return "$_rc"
+}
+
 # Auto-launch persistent HUD or boot splash on interactive top-level shells
 if [[ $- == *i* ]] && [ -z "${TMUX:-}" ] && [ -z "${CORAX_MODE:-}" ] && [ "${TERM_PROGRAM:-}" != "vscode" ] && [ -z "${VSCODE_IPC_HOOK_CLI:-}" ]; then
     if [ "${HYPERION_HUD_ENABLED:-1}" = "1" ] && command -v tmux >/dev/null 2>&1 && [ -x "$HOME/.local/bin/hyperion-launch.sh" ]; then
@@ -21,6 +79,14 @@ if [[ $- == *i* ]] && [ -z "${TMUX:-}" ] && [ -z "${CORAX_MODE:-}" ] && [ "${TER
             python3 "$HOME/.local/bin/hyperion-boot.py"
         fi
     fi
+fi
+
+# Track session ID for per-session project vault auto-lock on exit (non-tmux shells)
+if [ -z "${HYPERION_SESSION_ID:-}" ]; then
+    export HYPERION_SESSION_ID="shell-$$"
+fi
+if [ -z "${TMUX:-}" ] && [ -x "$HOME/.local/bin/hyperion-vault" ]; then
+    trap '"$HOME/.local/bin/hyperion-vault" session-cleanup "$HYPERION_SESSION_ID" >/dev/null 2>&1 || true' EXIT
 fi
 
 # Remove loud green background highlight on 777 directories (NTFS / WSL)
@@ -68,7 +134,7 @@ _hyperion_pwd_hook() {
     if [ "${HYPERION_WS_ENABLED:-1}" = "1" ] && [ "${HYPERION_HWS_NOTIFY:-1}" = "1" ] && declare -F _hws_detect_path >/dev/null 2>&1; then
         local hit
         if hit=$(_hws_detect_path "$PWD"); then
-            IFS='|' read -r _dn _dm _dp _de <<< "$hit"
+            IFS='|' read -r _dn _dm _dp _de _dt _dc <<< "$hit"
             if [ "$_de" = "1" ] && [ "${HWS_ACTIVE_NAME:-}" != "$_dn" ] && [ "${_HWS_LAST_WARN_DIR:-}" != "$_dp" ]; then
                 printf '\033[38;2;227;179;65m[hws]\033[0m Directory is bound to active workspace \033[1m'\''%s'\''\033[0m (\033[38;2;108;182;255m%s\033[0m) — run \033[1m%s\033[0m or \033[1mhws disable %s\033[0m.\n' \
                     "$_dn" "$_dm" "$_dn" "$_dn" >&2

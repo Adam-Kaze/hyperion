@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Shell, Config & OPSEC Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Unix LF line endings
+        run: |
+          python3 - << 'PYEOF'
+          import pathlib, sys
+          bad = []
+          for p in pathlib.Path(".").rglob("*"):
+              if not p.is_file():
+                  continue
+              if ".git" in p.parts or "assets" in p.parts:
+                  continue
+              if b"\r\n" in p.read_bytes():
+                  bad.append(p.as_posix())
+          if bad:
+              print("CRLF detected in:", bad)
+              sys.exit(1)
+          print("All text files use Unix LF.")
+          PYEOF
+
+      - name: Verify Bash syntax
+        run: |
+          for f in \
+            install.sh \
+            uninstall.sh \
+            bin/hyperion-launch.sh \
+            bin/hyperion-paste.sh \
+            bin/hyperion-reload \
+            bin/tmux-clip \
+            config/bashrc.hyperion.sh \
+            config/hws.sh; do
+            bash -n "$f"
+            echo "OK: $f"
+          done
+
+      - name: Verify VERSION, JSON & TOML configs
+        run: |
+          python3 - << 'PYEOF'
+          import json, pathlib, re, tomllib
+          ver = pathlib.Path("VERSION").read_text(encoding="utf-8").strip()
+          assert re.fullmatch(r"\d+\.\d+\.\d+", ver), f"Invalid SemVer in VERSION: {ver}"
+          json.loads(pathlib.Path("config/windows-terminal.template.json").read_text(encoding="utf-8"))
+          tomllib.loads(pathlib.Path("config/starship.toml").read_text(encoding="utf-8"))
+          print(f"VERSION=v{ver}, JSON & TOML valid.")
+          PYEOF
+
+      - name: OPSEC secret & local-path leak check
+        run: |
+          python3 - << 'PYEOF'
+          import pathlib, re, sys
+          secret_re = re.compile(
+              r"(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|"
+              r"AIza[0-9A-Za-z_-]{35}|AKIA[0-9A-Z]{16}|hf_[A-Za-z0-9]{20,}|"
+              r"BEGIN (RSA|OPENSSH|EC|PRIVATE) KEY)"
+          )
+          path_re = re.compile(
+              "(" + "/mnt/" + r"[a-z]/" + "Users/[^/]+" + "|" + "C:" + r"\\\\Users\\\\[^\\<]+" + ")"
+          )
+          hits = []
+          for p in pathlib.Path(".").rglob("*"):
+              if not p.is_file():
+                  continue
+              rel = p.relative_to(".").as_posix()
+              if rel.startswith((".git/", "assets/")) or rel in (".githooks/pre-commit", ".github/workflows/ci.yml"):
+                  continue
+              txt = p.read_text(encoding="utf-8", errors="ignore")
+              for i, ln in enumerate(txt.splitlines(), 1):
+                  if secret_re.search(ln) or path_re.search(ln):
+                      hits.append(f"{rel}:{i}")
+          if hits:
+              print("OPSEC check failed:", hits)
+              sys.exit(1)
+          print("OPSEC audit passed.")
+          PYEOF
+
+      - name: Installer dry-run smoke test
+        run: |
+          bash install.sh --dry-run --quick --no-font --no-terminal --user ci-runner
+
+  python-matrix:
+    name: Python ${{ matrix.python-version }} Stdlib Matrix
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Compile Python modules & CLI smoke check
+        run: |
+          python -m py_compile \
+            bin/hyperion \
+            bin/hyperion-gate \
+            bin/hyperion-installer.py \
+            bin/hyperion-top.py \
+            bin/hyperion-boot.py \
+            bin/hyperion-vault
+          python bin/hyperion version
+          python bin/hyperion help

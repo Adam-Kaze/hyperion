@@ -1,8 +1,54 @@
-# Hyperion
+<div align="center">
 
-Portable terminal workspace built primarily for **WSL 3** (with full compatibility across **WSL 2**, **WSL 1**, and **native Linux**), featuring a persistent 15-line telemetry HUD, isolated `tmux` session layer, and zero-lag project path cloaking (`hws`), written strictly with Bash and the Python 3 standard library.
+# HYPERION
 
-![Hyperion Terminal](assets/preview.png)
+**Sovereign Off-Grid Mainframe · K'ZE SECURITY LAB**
+
+*Enterprise-grade terminal workspace featuring a persistent 15-line TrueColor telemetry HUD, isolated `tmux` session architecture, live identity/background controls, zero-lag project path cloaking (`hws`), and one-command GitHub self-updates.*
+
+[![Version](https://img.shields.io/badge/version-v1.0.0-6CB6FF?style=flat-square)](CHANGELOG.md)
+[![CI](https://img.shields.io/github/actions/workflow/status/Adam-Kaze/hyperion/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/Adam-Kaze/hyperion/actions/workflows/ci.yml)
+[![Platform](https://img.shields.io/badge/platform-WSL%203%20%7C%20WSL%202%20%7C%20Linux-56D364?style=flat-square)](#install)
+[![Runtime](https://img.shields.io/badge/runtime-Bash%20%2B%20Python%203%20Stdlib-E3B341?style=flat-square)](#architecture)
+[![License](https://img.shields.io/badge/license-MIT-8B949E?style=flat-square)](LICENSE)
+
+</div>
+
+---
+
+![Hyperion Terminal Workspace](assets/preview.png)
+
+## Why Hyperion
+
+| Pillar | Capability |
+| :--- | :--- |
+| **Zero External Python Deps** | Built strictly on Bash + Python 3 standard library (`3.10–3.12+`) — zero PyPI supply-chain surface, instant startup. |
+| **WSL 3 First, Universal Everywhere** | Native **WSL 3** (`wslc` container runtime + Windows host CIM telemetry + UTF-16 clipboard), with full compatibility across **WSL 2**, **WSL 1**, and **native Linux** (`apt`, `pacman`, `dnf`, `zypper`, `apk`). |
+| **Isolated `tmux` Architecture** | Runs on a dedicated `tmux -L hyperion` socket with non-login shell panes so keybindings never collide with personal `tmux` sessions. |
+| **Live Zero-Friction Customization** | Change operator name (`hyperion user`), host/server (`hyperion host`), or terminal wallpaper & opacity (`hyperion bg pick`) live—no manual file editing, no `sudo`, no restarts. |
+| **One-Command GitHub Self-Update** | Run `hyperion update` to pull the latest SemVer release or commit directly from GitHub (works for both Git clones and standalone installs) with live HUD hot-reload. |
+| **Encrypted Project Vaults & Stealth Mode** | Lock any `hws` project with `gocryptfs` (AES-256-GCM; unlock once per terminal session, auto-lock on exit) and hide Hyperion behind a vanilla decoy user + cryptographic auth gate (`hyperion stealth isolate`). |
+| **OPSEC & Air-Gapped Ready** | Local `.env` / workspace registries never enter Git; set `HYPERION_NET_PROBE=0` for strict off-grid sessions with zero outbound probes. |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Shell["~/.bashrc hook"] --> Mod["~/.config/hyperion/bashrc.sh"]
+    Mod --> HWS["hws.sh (Zero-Lag Path Cloaking)"]
+    Mod --> Launch["hyperion-launch.sh (tmux -L hyperion)"]
+    Launch --> Boot["hyperion-boot.py (60 FPS Probe)"]
+    Launch --> HUD["hyperion-top.py (15-Line Telemetry HUD)"]
+    Launch --> Clip["tmux-clip / hyperion-paste.sh (UTF-16 WSL & Linux)"]
+    HUD --> HostMon["Windows CIM / Linux /proc + OLLAMA_HOST"]
+    CLI["hyperion CLI"] --> Custom["user · host · bg · config"]
+    CLI --> Ops["doctor · reload · update · uninstall"]
+    Ops --> GH["GitHub Releases / main"]
+```
+
+---
 
 ## Install
 
@@ -12,39 +58,61 @@ cd hyperion
 chmod +x install.sh && ./install.sh
 ```
 
-The interactive TUI installer automatically handles everything in one pass:
+The interactive TrueColor TUI installer provisions everything in a single pass:
 
-- Automatically detects **WSL 3** (primary default, including native `wslc` container awareness), **WSL 2**, **WSL 1**, or **native Linux** (`pacman`, `apt-get`, `dnf`, `zypper`, or `apk`) and installs required core packages (`tmux`, `starship`, `python3`, `curl`) plus optional tools (`lsd`, `bat`, `tree`, clipboard utilities) with clean spinners and silent logs.
-- Downloads and installs **JetBrainsMonoNL Nerd Font Mono** with live progress (to Windows user fonts on WSL 3/2/1, or `~/.local/share/fonts` on native Linux).
-- On **WSL 3 / 2 / 1**, safely backs up and merges the **Hyperion Carbon** color scheme, font, and wallpaper (`assets/Hyperion-BG.jpg`) into Windows Terminal `settings.json`. On **native Linux**, exports ready-to-include theme files for Kitty, Alacritty, and Ghostty under `~/.config/hyperion/themes/`.
-- Backs up your existing `~/.bashrc` and `~/.config/starship.toml` under `~/.config/hyperion/backups/` and wires a cleanly delimited hook block.
+- Detects **WSL 3** (primary default, including `wslc`), **WSL 2**, **WSL 1**, or **native Linux** and installs required packages (`tmux`, `starship`, `python3`, `curl`) plus optional CLI tools (`lsd`, `bat`, `tree`, clipboard utilities) with live Braille spinners and silent logs.
+- Downloads and installs **JetBrainsMonoNL Nerd Font Mono** with live progress (Windows user fonts on WSL, or `~/.local/share/fonts` on native Linux).
+- On **WSL 3 / 2 / 1**, backs up and safely merges the **Hyperion Carbon** color scheme, font, and wallpaper (`assets/Hyperion-BG.jpg`) into Windows Terminal `settings.json`. On **native Linux**, exports themes for Kitty, Alacritty, and Ghostty under `~/.config/hyperion/themes/`.
+- Backs up existing `~/.bashrc` and `~/.config/starship.toml` under `~/.config/hyperion/backups/` and installs a delimited hook block.
 
-Useful installer flags:
+### Installer Flags
 
 ```bash
 ./install.sh --dry-run            # Preview all steps without changing your system
-./install.sh --quick              # Non-interactive install/update using defaults
-./install.sh --user Kyle          # Pre-set operator name for the HUD header
-./install.sh --target wsl3        # Override detected platform (auto|wsl3|wsl2|wsl1|linux)
-./install.sh --uninstall          # Cleanly remove Hyperion and restore shell configs
+./install.sh --quick              # Unattended install/update with defaults
+./install.sh --user Kyle          # Pre-set operator name
+./install.sh --target wsl3        # Override platform detection (auto|wsl3|wsl2|wsl1|linux)
+./install.sh --uninstall          # Cleanly remove Hyperion and restore shell backups
 ```
 
-## Usage
+---
 
-### Hyperion CLI (`hyperion`)
+## Updating Hyperion
+
+Check for new versions or self-update directly from GitHub with one command:
+
+```bash
+hyperion update --check           # Check GitHub for newer releases/commits (read-only)
+hyperion update                   # Pull/download latest release, apply update & hot-reload HUD
+hyperion update --full            # Also re-run Nerd Font & Windows Terminal theme sync
+```
+
+*(Alias `hyperion upgrade` is also supported. Works both from a Git clone and standalone if the cloned folder was removed.)*
+
+---
+
+## CLI Reference (`hyperion`)
 
 | Command | Action |
 | :--- | :--- |
-| `hyperion doctor` | Check Python, `tmux`, Starship, Nerd Font, clipboard, TrueColor, Ollama, and `hws` health |
+| `hyperion user [<name>\|--reset]` | Change operator name live across HUD, boot splash, and Starship prompt |
+| `hyperion host [<name>\|--device <n>\|--reset]` | Change `@HOST` server name or top-left `<DEVICE> · WORKSTATION` label live |
+| `hyperion bg [pick\|<image>\|opacity <v>\|off\|reset]` | Pick or apply terminal wallpaper & opacity live (auto-backs up Windows Terminal `settings.json`) |
+| `hyperion stealth [status\|on\|off\|encrypt\|isolate]` | Hide Hyperion behind a vanilla decoy shell & encrypted `gocryptfs` auth gate (single-user or dual-user OS isolation) |
+| `hyperion login` / `hyperion lock` | Authenticate into a stealth Hyperion session, or immediately lock all vaults & engage stealth |
+| `hyperion update [--check\|--full\|--force]` | Check or self-update Hyperion from GitHub |
+| `hyperion doctor` | Audit platform, Python, `tmux`, Starship, Nerd Font, UTF-16 clipboard, Ollama, `hws`, and version status |
 | `hyperion reload` | Re-read `~/.config/hyperion/hyperion.env` and hot-restart the top HUD pane |
-| `hyperion config [list\|get\|set\|edit]` | View or update runtime settings (auto-reloads HUD on `set`) |
+| `hyperion config [list\|get\|set\|edit]` | Inspect or update `~/.config/hyperion/hyperion.env` (auto-reloads HUD on `set`) |
 | `hyperion hud [toggle\|on\|off]` | Toggle fullscreen workspace zoom or default HUD auto-launch |
-| `hyperion update` | Pull latest changes from your cloned repo and run `./install.sh --quick` |
-| `hyperion uninstall [--purge]` | Remove Hyperion binaries and shell hooks cleanly |
+| `hyperion uninstall [--purge]` | Cleanly remove binaries, shell hooks, and restore backups |
+| `hyperion version` | Print installed SemVer release (`Hyperion v1.0.0`) |
 
-### Workspaces (`hws`)
+---
 
-`hws` manages project shortcuts and masks deep filesystem paths into a clean virtual prefix (e.g., `/app/core`) with zero prompt overhead. State is stored locally in `~/.config/hyperion/workspaces.conf` and excluded from Git.
+## Workspaces (`hws`)
+
+`hws` manages instant project shortcuts and masks deep filesystem paths into clean virtual prefixes (e.g., `/app/core`) with zero prompt lag. State lives locally in `~/.config/hyperion/workspaces.conf` (excluded from Git).
 
 ```bash
 # Register workspaces
@@ -54,55 +122,80 @@ hws add apni  ~/projects/apni  /apni
 # Jump into a workspace and activate prompt cloaking
 corax
 
-# Audit, relocate, or disable unused bindings
+# Audit, relocate, or clean up bindings
 hws check
 hws set-path corax ~/workspace/corax
 hws disable apni
 hws prune
 
-# Exit cloaking mode
+# Exit cloak mode
 hws leave
+
+# Create a brand-new encrypted project vault, or encrypt an existing workspace
+hws add --locked vault01 /vault01
+hws lock corax                    # Encrypt existing workspace (AES-256-GCM via gocryptfs)
+corax                             # Prompts passphrase ONCE per terminal session; free entry/exit after
+hws lock corax                    # Manually re-lock immediately (also auto-locks when terminal closes)
+hws lock --all                    # Lock every active vault immediately
+hws passwd corax                  # Rotate vault passphrase
 ```
 
-When entering a directory manually via `cd` that is still bound to an active workspace, Hyperion prints a single non-intrusive notice. Run `hws help` for the full subcommand list (`rename`, `set-mask`, `rm`, `on`, `off`).
+Run `hws help` for the complete subcommand list (`status`, `rename`, `set-mask`, `rm`, `on`, `off`, `unlock`, `passwd`).
 
-### Keybindings
+---
+
+## Security & Stealth Isolation
+
+Hyperion provides two layers of cryptographic protection that work identically across **WSL 3 / 2 / 1** and **any Linux distro** (Ubuntu, Debian, Arch, Fedora, openSUSE, Alpine) with **0ms normal prompt lag**:
+
+1. **Per-Project `gocryptfs` Vaults (`hws lock`):**
+   - Encrypts both file contents and filenames (AES-256-GCM) inside an opaque `0700` directory (`~/.local/share/.sysdata/<id>`).
+   - Unlock once per session when entering the project; move freely in and out during that session; automatically unmounts and removes the temporary mountpoint when the terminal closes.
+2. **Hidden Operator & Decoy Shell (`hyperion stealth`):**
+   - **Single-User Stealth (`hyperion stealth on` / `hyperion stealth encrypt`):** New terminals open as a 100% vanilla Linux shell with zero Hyperion TUI or trace; run `hyperion login` to authenticate via passphrase into your encrypted session.
+   - **Enterprise Dual-User OS Isolation (`hyperion stealth isolate`):** Provisions a dedicated `chmod 700` hidden operator Linux account with an encrypted core vault and mandatory cryptographic auth gate (`bin/hyperion-gate`), leaving the default Windows WSL / Linux user completely vanilla and unable to list, access, or detect encrypted operator projects:
+     - **WSL:** Normal `wsl` opens the vanilla decoy user; enter Hyperion via `wsl -u <operator>` (triggers cryptographic username + passphrase gate).
+     - **Any Linux Distro:** Standard login opens the decoy user; enter Hyperion via `su - <operator>` or TTY login (PAM password + cryptographic vault passphrase).
+
+---
+
+## Keybindings
 
 | Shortcut | Action |
 | :--- | :--- |
 | `Alt + Z` | Toggle fullscreen workspace (hide/show top HUD) |
 | `Ctrl + C` *(during boot)* | Skip the 60 FPS boot sequence |
-| Drag + `Ctrl + C` / `Enter` | Drag to highlight (stays selected on release); press `Ctrl + C` / `Enter` to copy UTF-8 safely, or `Esc` / `q` to cancel |
-| Double-click / drag on HUD | Copy live metrics (such as IP address) without moving shell focus |
+| Drag + `Ctrl + C` / `Enter` | Drag to highlight (stays selected on release); press `Ctrl + C` or `Enter` to copy UTF-8 safely, or `Esc` / `q` to cancel |
+| Double-click / drag on HUD | Copy live metrics (such as IP address) without stealing shell focus |
 | Right-click *(terminal pane)* | Auto-paste from system clipboard |
 | `hyperion reload` | Hot-reload the top HUD with updated `hyperion.env` |
+
+---
 
 ## Configuration
 
 <details>
 <summary><strong>Runtime Settings (<code>~/.config/hyperion/hyperion.env</code>)</strong></summary>
 
-Edit `hyperion.env` (or use `hyperion config set KEY VALUE`) and apply changes live with `hyperion reload`:
+Manage via `hyperion user`, `hyperion host`, `hyperion bg`, `hyperion config set KEY VALUE`, or edit directly and run `hyperion reload`:
 
 ```env
 HYPERION_USER=""
-HYPERION_TITLE="HYPERION"
-HYPERION_SUBTITLE="SOVEREIGN OFF-GRID MAINFRAME"
+HYPERION_HOST=""
+HYPERION_DEVICE=""
+HYPERION_TITLE=""                   # Auto-displays "<DEVICE> · WORKSTATION" when empty
+HYPERION_SUBTITLE="SOVEREIGN OFF-GRID MAINFRAME · K'ZE SECURITY LAB"
 
 HYPERION_BOOT_ENABLED=1
 HYPERION_BOOT_FPS=60
 HYPERION_HUD_ENABLED=1
-HYPERION_NET_PROBE=1
+HYPERION_NET_PROBE=1                # Set 0 for strict air-gapped / off-grid mode
 
 # OLLAMA_HOST="http://127.0.0.1:11434"
 
 HYPERION_WS_ENABLED=1
 HYPERION_HWS_NOTIFY=1
 ```
-
-- Set `HYPERION_NET_PROBE=0` for strict air-gapped/off-grid sessions (disables periodic `1.1.1.1` / `cloudflare.com` checks).
-- Set `OLLAMA_HOST` to probe local or Windows-host Ollama endpoints on custom hosts/ports.
-- Hyperion runs on a dedicated `tmux -L hyperion` server socket so it never conflicts with your personal `tmux` sessions, and automatically skips the 60 FPS boot animation on headless SSH sessions.
 
 </details>
 
@@ -117,11 +210,11 @@ If you ran `./install.sh --no-terminal` or prefer manual configuration:
 
 </details>
 
-## Development
+---
 
-Enable the bundled pre-commit hook and LF enforcement before committing changes so secret patterns and local paths are blocked automatically:
+## Governance & Contributing
 
-```bash
-git config core.hooksPath .githooks
-git config core.autocrlf false
-```
+- **Changelog & Releases:** See [CHANGELOG.md](CHANGELOG.md) — versioned with SemVer starting at `v1.0.0` (source of truth: [VERSION](VERSION)).
+- **Security & OPSEC Policy:** See [SECURITY.md](SECURITY.md).
+- **Contributing & Release Workflow:** See [CONTRIBUTING.md](CONTRIBUTING.md).
+- **License:** Released under the [MIT License](LICENSE) — © 2026 **K'ZE SECURITY LAB**.

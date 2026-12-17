@@ -1,0 +1,41 @@
+name: Bug Report
+description: Report a bug in Hyperion HUD, CLI, installer, or HWS
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear, concise description of the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `...`
+        2. Observe `...`
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Environment
+      options:
+        - WSL 3 (Windows 11)
+        - WSL 2 (Windows 11/10)
+        - WSL 1
+        - Native Linux (Ubuntu / Debian)
+        - Native Linux (Arch / Fedora / Other)
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `hyperion doctor` & `hyperion --version`
+      description: Redact any private IPs or personal paths before posting.
+      render: text
+    validations:
+      required: false

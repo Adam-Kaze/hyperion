@@ -79,6 +79,45 @@ def get_wsl_label():
     return "WSL 3"
 
 
+def get_version_tag():
+    for path in (
+        os.path.expanduser("~/.config/hyperion/VERSION"),
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "VERSION"),
+    ):
+        if os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    v = f.read().strip()
+                if v:
+                    return f"v{v.lstrip('v')}"
+            except Exception:
+                pass
+    return "v1.0.0"
+
+
+def get_host_name():
+    env_host = os.environ.get("HYPERION_HOST", "").strip()
+    if env_host:
+        return env_host.upper()
+    return socket.gethostname().upper()
+
+
+def get_device_name():
+    env_dev = os.environ.get("HYPERION_DEVICE", "").strip()
+    if env_dev:
+        return env_dev.upper()
+    meta_path = os.path.expanduser("~/.config/hyperion/install.meta")
+    if os.path.exists(meta_path):
+        try:
+            with open(meta_path, encoding="utf-8") as f:
+                dev = json.load(f).get("device_name", "").strip()
+            if dev:
+                return dev.upper()
+        except Exception:
+            pass
+    return socket.gethostname().upper()
+
+
 def get_operator_name():
     for candidate in (
         os.environ.get("HYPERION_USER", "").strip(),
@@ -463,13 +502,15 @@ def main():
     rt_txt = get_runtime_info()
 
     user = get_operator_name()
-    host = socket.gethostname().upper()
+    host = get_host_name()
+    device_name = get_device_name()
 
-    title_txt = os.environ.get("HYPERION_TITLE", "HYPERION").strip() or "HYPERION"
-    sub_raw = os.environ.get("HYPERION_SUBTITLE", "SOVEREIGN OFF-GRID MAINFRAME").strip()
+    custom_title = os.environ.get("HYPERION_TITLE", "").strip()
+    title_txt = custom_title if custom_title else f"{device_name} · WORKSTATION"
+    sub_raw = os.environ.get("HYPERION_SUBTITLE", "SOVEREIGN OFF-GRID MAINFRAME · K'ZE SECURITY LAB").strip()
     top_l = f"{WHT}{title_txt}{RST}"
     top_r = f"{DIM}{user}@{host} · {time.strftime('%Y-%m-%d %H:%M %Z')}{RST}  {GRN}●{RST}"
-    bot_l = f"{DIM}{sub_raw}{RST}"
+    bot_l = f"{DIM}K'ZE SECURITY LAB · {get_version_tag()}{RST}"
     bot_r = f"{DIM}[{SLV}Ctrl+C{DIM}] SKIP{RST}"
 
     left_checks = [

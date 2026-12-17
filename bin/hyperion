@@ -2,6 +2,8 @@
 """Hyperion unified CLI (launch, reload, doctor, config, hud, update, uninstall)."""
 
 import base64
+import datetime
+import getpass
 import json
 import os
 import platform
@@ -11,16 +13,44 @@ import socket
 import struct
 import subprocess
 import sys
+import tarfile
+import tempfile
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
-VERSION = "1.1.0"
+DEFAULT_VERSION = "1.0.0"
+DEFAULT_REPO = "Adam-Kaze/hyperion"
 HOME = Path.home()
 CONF_DIR = HOME / ".config/hyperion"
 ENV_FILE = CONF_DIR / "hyperion.env"
 WS_FILE = CONF_DIR / "workspaces.conf"
 META_FILE = CONF_DIR / "install.meta"
+VER_FILE = CONF_DIR / "VERSION"
 LOCAL_BIN = HOME / ".local/bin"
+
+
+def read_installed_version():
+    for p in (
+        VER_FILE,
+        Path(__file__).resolve().parent.parent / "VERSION",
+    ):
+        if p.is_file():
+            val = p.read_text(encoding="utf-8", errors="ignore").strip().lstrip("v")
+            if val:
+                return val
+    if META_FILE.exists():
+        try:
+            val = json.loads(META_FILE.read_text(encoding="utf-8")).get("version", "").strip().lstrip("v")
+            if val:
+                return val
+        except Exception:
+            pass
+    return DEFAULT_VERSION
+
+
+VERSION = read_installed_version()
 
 USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 BDR = "\033[38;2;48;54;61m" if USE_COLOR else ""
@@ -34,12 +64,14 @@ RED = "\033[38;2;248;81;73m" if USE_COLOR else ""
 RST = "\033[0m" if USE_COLOR else ""
 
 HUD_RESPAWN_CMD = (
-    'bash -c \'unset HYPERION_USER HYPERION_TITLE HYPERION_SUBTITLE '
+    'bash -c \'unset HYPERION_USER HYPERION_HOST HYPERION_DEVICE HYPERION_TITLE HYPERION_SUBTITLE '
     'HYPERION_LAB_NAME HYPERION_NET_PROBE; '
     'set -a; [ -f "$HOME/.config/hyperion/hyperion.env" ] && '
     'source "$HOME/.config/hyperion/hyperion.env"; set +a; '
     'exec python3 "$HOME/.local/bin/hyperion-top.py"\''
 )
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 
 
 def is_wsl():
@@ -178,19 +210,600 @@ def find_hud_pane():
     return None
 
 
-def cmd_reload():
+def cmd_reload(quiet=False):
     if not os.environ.get("TMUX"):
-        print(f"{AMB}[hyperion]{RST} Not inside an active Hyperion tmux session.")
+        if not quiet:
+            print(f"{AMB}[hyperion]{RST} Not inside an active Hyperion tmux session.")
         return 1
     pane = find_hud_pane()
     if not pane:
-        print(f"{AMB}[hyperion]{RST} HUD pane not found in current tmux window.")
+        if not quiet:
+            print(f"{AMB}[hyperion]{RST} HUD pane not found in current tmux window.")
         return 1
     res = subprocess.run(["tmux", "respawn-pane", "-k", "-t", pane, HUD_RESPAWN_CMD])
     if res.returncode == 0:
-        print(f"{GRN}[hyperion]{RST} HUD reloaded with latest hyperion.env.")
+        if not quiet:
+            print(f"{GRN}[hyperion]{RST} HUD reloaded with latest hyperion.env.")
         return 0
     return res.returncode
+
+
+def _reload_hud_if_active():
+    if os.environ.get("TMUX") and find_hud_pane():
+        return cmd_reload(quiet=True) == 0
+    return False
+
+
+def _validate_identity_label(val, field, max_len=36):
+    cleaned = val.strip()
+    if not cleaned:
+        print(f"{RED}[ERROR]{RST} {field} cannot be empty.")
+        return None
+    if len(cleaned) > max_len:
+        print(f"{RED}[ERROR]{RST} {field} is too long (max {max_len} chars).")
+        return None
+    if any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
+        print(f"{RED}[ERROR]{RST} {field} contains invalid control characters.")
+        return None
+    return cleaned
+
+
+def cmd_user(args):
+    env_map = parse_env_file(ENV_FILE)
+    os_user = os.environ.get("USER") or getpass.getuser() or "user"
+    if not args or args[0] in ("status", "show"):
+        cur = env_map.get("HYPERION_USER", "").strip()
+        eff = cur or os_user
+        mode = "custom" if cur else "OS default"
+        print(f"\n{WHT}HYPERION USER{RST}")
+        print(f"  {DIM}Active Operator :{RST} {WHT}{eff}{RST} {DIM}({mode}){RST}")
+        print(f"  {DIM}Usage           :{RST} {BLU}hyperion user <name>{RST}  ·  {BLU}hyperion user --reset{RST}\n")
+        return 0
+
+    if args[0] in ("-h", "--help", "help"):
+        print("Usage: hyperion user [<name> | --reset]")
+        return 0
+
+    if args[0] in ("--reset", "reset"):
+        set_env_key("HYPERION_USER", "")
+        reloaded = _reload_hud_if_active()
+        tail = f" {DIM}(HUD & prompt updated){RST}" if reloaded else ""
+        print(f"{GRN}[OK]{RST} Operator name reset to OS default ({WHT}{os_user}{RST}).{tail}")
+        return 0
+
+    name = _validate_identity_label(" ".join(args), "Operator name", max_len=32)
+    if not name:
+        return 1
+    set_env_key("HYPERION_USER", name)
+    reloaded = _reload_hud_if_active()
+    tail = f" {DIM}(HUD & prompt updated){RST}" if reloaded else ""
+    print(f"{GRN}[OK]{RST} Operator name set to {WHT}{name}{RST}.{tail}")
+    return 0
+
+
+def cmd_host(args):
+    env_map = parse_env_file(ENV_FILE)
+    meta = json.loads(META_FILE.read_text(encoding="utf-8")) if META_FILE.exists() else {}
+    os_host = socket.gethostname()
+    meta_dev = meta.get("device_name", "").strip() or os_host.upper()
+
+    if not args or args[0] in ("status", "show"):
+        cur_host = env_map.get("HYPERION_HOST", "").strip()
+        cur_dev = env_map.get("HYPERION_DEVICE", "").strip()
+        print(f"\n{WHT}HYPERION HOST & DEVICE{RST}")
+        print(f"  {DIM}Host / Server   :{RST} {WHT}{cur_host or os_host}{RST} {DIM}({'custom' if cur_host else 'OS default'}){RST}")
+        print(f"  {DIM}Workstation     :{RST} {WHT}{(cur_dev or meta_dev).upper()} · WORKSTATION{RST} {DIM}({'custom' if cur_dev else 'auto-detected'}){RST}")
+        print(f"  {DIM}Usage           :{RST} {BLU}hyperion host <name>{RST}  ·  {BLU}hyperion host --device <name>{RST}  ·  {BLU}hyperion host --reset{RST}\n")
+        return 0
+
+    if args[0] in ("-h", "--help", "help"):
+        print("Usage: hyperion host [<server_name> | --device <device_name> | --reset]")
+        return 0
+
+    if args[0] in ("--reset", "reset"):
+        set_env_key("HYPERION_HOST", "")
+        set_env_key("HYPERION_DEVICE", "")
+        reloaded = _reload_hud_if_active()
+        tail = f" {DIM}(HUD & prompt updated){RST}" if reloaded else ""
+        print(f"{GRN}[OK]{RST} Host & workstation device reset to auto-detect ({WHT}{os_host}{RST} / {WHT}{meta_dev}{RST}).{tail}")
+        return 0
+
+    if args[0] in ("--device", "-d"):
+        if len(args) < 2:
+            print("Usage: hyperion host --device <device_name>")
+            return 1
+        dev = _validate_identity_label(" ".join(args[1:]), "Device name", max_len=32)
+        if not dev:
+            return 1
+        set_env_key("HYPERION_DEVICE", dev)
+        reloaded = _reload_hud_if_active()
+        tail = f" {DIM}(HUD updated){RST}" if reloaded else ""
+        print(f"{GRN}[OK]{RST} Workstation header set to {WHT}{dev.upper()} · WORKSTATION{RST}.{tail}")
+        if env_map.get("HYPERION_TITLE", "").strip():
+            print(f"  {AMB}!{RST} {DIM}Note: HYPERION_TITLE is currently set; clear it via 'hyperion config set HYPERION_TITLE \"\"' to show device name.{RST}")
+        return 0
+
+    host_val = _validate_identity_label(" ".join(args), "Host name", max_len=36)
+    if not host_val:
+        return 1
+    set_env_key("HYPERION_HOST", host_val)
+    reloaded = _reload_hud_if_active()
+    tail = f" {DIM}(HUD & prompt updated){RST}" if reloaded else ""
+    print(f"{GRN}[OK]{RST} Host / server name set to {WHT}{host_val}{RST}.{tail}")
+    return 0
+
+
+def strip_jsonc(text):
+    """Strip // comments, /* */ comments, and trailing commas while preserving strings."""
+    out = []
+    i, n, in_str = 0, len(text), False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    cleaned = "".join(out)
+    result = []
+    i, n, in_str = 0, len(cleaned), False
+    while i < n:
+        ch = cleaned[i]
+        if in_str:
+            result.append(ch)
+            if ch == "\\" and i + 1 < n:
+                result.append(cleaned[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            result.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and cleaned[j] in " \t\r\n":
+                j += 1
+            if j < n and cleaned[j] in "}]":
+                i += 1
+                continue
+        result.append(ch)
+        i += 1
+    return "".join(result)
+
+
+def _find_powershell():
+    found = shutil.which("powershell.exe")
+    if found:
+        return found
+    fb = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+    return fb if os.path.exists(fb) else None
+
+
+def _run_ps(script, timeout=30):
+    ps = _find_powershell()
+    if not ps:
+        return None
+    enc = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    return subprocess.run(
+        [ps, "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def _wslpath_to_unix(win_path):
+    if not win_path:
+        return None
+    if shutil.which("wslpath"):
+        res = subprocess.run(["wslpath", "-u", win_path], capture_output=True, text=True)
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", win_path)
+    if m:
+        return f"/mnt/{m.group(1).lower()}/{m.group(2).replace(chr(92), '/')}"
+    return None
+
+
+def _get_win_profile_paths():
+    script = (
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+        "$u=[Environment]::GetFolderPath('UserProfile');"
+        "$l=[Environment]::GetFolderPath('LocalApplicationData');"
+        "Write-Output \"$u|$l\""
+    )
+    try:
+        res = _run_ps(script, timeout=12)
+        if res and res.returncode == 0 and res.stdout.strip():
+            parts = res.stdout.strip().splitlines()[-1].split("|", 1)
+            if len(parts) == 2 and parts[0] and parts[1]:
+                return {
+                    "user_win": parts[0].strip(),
+                    "local_win": parts[1].strip(),
+                    "user_wsl": _wslpath_to_unix(parts[0].strip()),
+                    "local_wsl": _wslpath_to_unix(parts[1].strip()),
+                }
+    except Exception:
+        pass
+    return None
+
+
+def _find_wt_settings(win_paths):
+    if not win_paths or not win_paths.get("local_wsl"):
+        return None
+    local = Path(win_paths["local_wsl"])
+    for rel in (
+        "Packages/Microsoft.WindowsTerminal_8wekyb3d8bbwe/LocalState/settings.json",
+        "Packages/Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe/LocalState/settings.json",
+        "Microsoft/Windows Terminal/settings.json",
+    ):
+        cand = local / rel
+        if cand.exists():
+            return cand
+    return None
+
+
+def parse_opacity(raw):
+    s = str(raw).strip().rstrip("%")
+    val = float(s)
+    if val > 1.0:
+        if val <= 100.0:
+            val = val / 100.0
+        else:
+            raise ValueError("out of range")
+    if val < 0.0 or val > 1.0:
+        raise ValueError("out of range")
+    return round(val, 2)
+
+
+def update_wt_background(settings_path, backup_dir, bg_win_path=None, opacity=None, disable=False):
+    raw_text = settings_path.read_text(encoding="utf-8-sig")
+    current = json.loads(strip_jsonc(raw_text))
+
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(settings_path, backup_dir / "windows-terminal.settings.json")
+    shutil.copy2(settings_path, settings_path.with_name(f"settings.json.hyperion-bak-{ts}"))
+
+    profiles = current.setdefault("profiles", {})
+    defaults = profiles.setdefault("defaults", {})
+
+    if disable:
+        defaults.pop("backgroundImage", None)
+    elif bg_win_path is not None:
+        defaults["backgroundImage"] = bg_win_path
+        defaults.setdefault("backgroundImageAlignment", "center")
+        defaults.setdefault("backgroundImageStretchMode", "uniformToFill")
+        defaults.setdefault("backgroundImageOpacity", 0.28)
+
+    if opacity is not None:
+        defaults["backgroundImageOpacity"] = opacity
+
+    tmp_path = settings_path.with_name("settings.json.hyperion.tmp")
+    with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(current, f, indent=4)
+        f.write("\n")
+    os.replace(tmp_path, settings_path)
+    return defaults.get("backgroundImage"), defaults.get("backgroundImageOpacity")
+
+
+def _update_linux_bg_themes(img_path=None, opacity=None, disable=False):
+    themes_dir = CONF_DIR / "themes"
+    themes_dir.mkdir(parents=True, exist_ok=True)
+    kitty_file = themes_dir / "kitty-hyperion-carbon.conf"
+    ghostty_file = themes_dir / "ghostty-hyperion-carbon.conf"
+
+    def patch_kv(file_path, updates, removals):
+        if not file_path.exists():
+            return
+        lines = file_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        out = []
+        seen = set()
+        for ln in lines:
+            key = ln.split("=", 1)[0].split()[0] if ln.strip() and not ln.lstrip().startswith("#") else ""
+            if key in removals:
+                continue
+            if key in updates:
+                out.append(updates[key])
+                seen.add(key)
+            else:
+                out.append(ln)
+        for k, rendered in updates.items():
+            if k not in seen:
+                out.append(rendered)
+        with open(file_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(out) + "\n")
+
+    if disable:
+        patch_kv(kitty_file, {}, {"background_image", "background_tint"})
+        patch_kv(ghostty_file, {}, {"background-image", "background-image-opacity"})
+        return
+
+    k_upd, g_upd = {}, {}
+    if img_path is not None:
+        k_upd["background_image"] = f"background_image {img_path}"
+        g_upd["background-image"] = f"background-image = {img_path}"
+    if opacity is not None:
+        tint = round(max(0.0, min(1.0, 1.0 - opacity)), 2)
+        k_upd["background_tint"] = f"background_tint {tint}"
+        g_upd["background-image-opacity"] = f"background-image-opacity = {opacity}"
+    patch_kv(kitty_file, k_upd, set())
+    patch_kv(ghostty_file, g_upd, set())
+
+
+def _resolve_image_path(raw_path):
+    s = raw_path.strip()
+    if re.match(r"^[A-Za-z]:[\\/]", s):
+        converted = _wslpath_to_unix(s)
+        if converted:
+            s = converted
+    p = Path(os.path.expanduser(s)).resolve()
+    if not p.is_file():
+        print(f"{RED}[ERROR]{RST} Image file not found: {raw_path}")
+        return None
+    if p.suffix.lower() not in IMAGE_EXTS:
+        print(f"{RED}[ERROR]{RST} Unsupported image format '{p.suffix}'. Supported: {', '.join(sorted(IMAGE_EXTS))}")
+        return None
+    return p
+
+
+def _pick_image_dialog(wsl_env):
+    if wsl_env:
+        script = (
+            "Add-Type -AssemblyName System.Windows.Forms;"
+            "$d = New-Object System.Windows.Forms.OpenFileDialog;"
+            "$d.Title = 'Select Hyperion Background Image';"
+            "$d.Filter = 'Image Files|*.jpg;*.jpeg;*.png;*.webp;*.gif;*.bmp|All Files|*.*';"
+            "$d.InitialDirectory = [Environment]::GetFolderPath('MyPictures');"
+            "$owner = New-Object System.Windows.Forms.Form;"
+            "$owner.TopMost = $true;"
+            "if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {"
+            "  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8;"
+            "  [Console]::WriteLine($d.FileName)"
+            "}"
+        )
+        try:
+            res = _run_ps(script, timeout=180)
+            if res and res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip().splitlines()[-1]
+            return ""
+        except Exception as exc:
+            print(f"{RED}[ERROR]{RST} Could not open Windows file picker: {exc}")
+            return None
+
+    if shutil.which("zenity"):
+        res = subprocess.run(
+            ["zenity", "--file-selection", "--title=Select Hyperion Background Image", "--file-filter=Images | *.jpg *.jpeg *.png *.webp *.gif *.bmp"],
+            capture_output=True, text=True,
+        )
+        return res.stdout.strip() if res.returncode == 0 else ""
+    if shutil.which("kdialog"):
+        res = subprocess.run(
+            ["kdialog", "--getopenfilename", str(HOME), "*.jpg *.jpeg *.png *.webp *.gif *.bmp | Image Files"],
+            capture_output=True, text=True,
+        )
+        return res.stdout.strip() if res.returncode == 0 else ""
+    print(f"{AMB}[hyperion]{RST} No GUI picker found. Pass a file path directly: {BLU}hyperion bg /path/to/image.jpg{RST}")
+    return None
+
+
+def _find_default_wallpaper(win_paths):
+    candidates = []
+    if win_paths and win_paths.get("user_wsl"):
+        candidates.append(Path(win_paths["user_wsl"]) / "Pictures/Wallpaper/Hyperion-BG.jpg")
+    candidates.append(CONF_DIR / "Hyperion-BG.jpg")
+    if META_FILE.exists():
+        try:
+            repo_dir = Path(json.loads(META_FILE.read_text(encoding="utf-8")).get("repo_dir", ""))
+            candidates.append(repo_dir / "assets/Hyperion-BG.jpg")
+        except Exception:
+            pass
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
+def cmd_bg(args):
+    wsl_env = is_wsl()
+    win_paths = _get_win_profile_paths() if wsl_env else None
+    wt_settings = _find_wt_settings(win_paths) if wsl_env else None
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_dir = CONF_DIR / "backups" / ts
+
+    if not args or args[0] in ("status", "show"):
+        env_map = parse_env_file(ENV_FILE)
+        bg_cur = env_map.get("HYPERION_BG_IMAGE", "")
+        op_cur = env_map.get("HYPERION_BG_OPACITY", "")
+        if wt_settings:
+            try:
+                cur_json = json.loads(strip_jsonc(wt_settings.read_text(encoding="utf-8-sig")))
+                dfl = cur_json.get("profiles", {}).get("defaults", {})
+                bg_cur = dfl.get("backgroundImage") or "(disabled)"
+                op_cur = str(dfl.get("backgroundImageOpacity", "0.28"))
+            except Exception:
+                pass
+        print(f"\n{WHT}HYPERION BACKGROUND{RST}")
+        print(f"  {DIM}Image           :{RST} {SLV}{bg_cur or 'default (Hyperion-BG.jpg)'}{RST}")
+        print(f"  {DIM}Opacity         :{RST} {SLV}{op_cur or '0.28'}{RST}")
+        print(f"  {DIM}Usage           :{RST} {BLU}hyperion bg pick{RST}  ·  {BLU}hyperion bg <image> [--opacity 0.28]{RST}")
+        print(f"                   {BLU}hyperion bg opacity <0.0-1.0>{RST}  ·  {BLU}hyperion bg off{RST}  ·  {BLU}hyperion bg reset{RST}\n")
+        return 0
+
+    if args[0] in ("-h", "--help", "help"):
+        print(
+            "Usage:\n"
+            "  hyperion bg pick [--opacity <0.0-1.0>]     Pick an image via file dialog\n"
+            "  hyperion bg <image_path> [--opacity <val>] Set terminal background image\n"
+            "  hyperion bg opacity <0.0-1.0 | 0-100%>     Adjust background opacity live\n"
+            "  hyperion bg off                            Disable background image (solid dark)\n"
+            "  hyperion bg reset                          Restore default Hyperion-BG.jpg"
+        )
+        return 0
+
+    # Parse optional --opacity flag anywhere in args
+    opacity = None
+    filtered = []
+    i = 0
+    while i < len(args):
+        if args[i] in ("--opacity", "-o"):
+            if i + 1 >= len(args):
+                print(f"{RED}[ERROR]{RST} Missing value for --opacity (e.g. 0.28 or 30%).")
+                return 1
+            try:
+                opacity = parse_opacity(args[i + 1])
+            except ValueError:
+                print(f"{RED}[ERROR]{RST} Invalid opacity '{args[i + 1]}'. Use 0.0–1.0 or 0–100%.")
+                return 1
+            i += 2
+            continue
+        filtered.append(args[i])
+        i += 1
+
+    action = filtered[0] if filtered else ""
+
+    # Opacity-only update
+    if action == "opacity" or (not action and opacity is not None):
+        if action == "opacity":
+            if len(filtered) < 2:
+                print("Usage: hyperion bg opacity <0.0-1.0 | 0-100%>")
+                return 1
+            try:
+                opacity = parse_opacity(filtered[1])
+            except ValueError:
+                print(f"{RED}[ERROR]{RST} Invalid opacity '{filtered[1]}'. Use 0.0–1.0 or 0–100%.")
+                return 1
+        set_env_key("HYPERION_BG_OPACITY", str(opacity))
+        if wsl_env:
+            if not wt_settings:
+                print(f"{AMB}[hyperion]{RST} Windows Terminal settings.json not found.")
+                return 1
+            update_wt_background(wt_settings, backup_dir, opacity=opacity)
+            print(f"{GRN}[OK]{RST} Background opacity set to {WHT}{opacity}{RST} {DIM}(applied live in Windows Terminal){RST}")
+        else:
+            _update_linux_bg_themes(opacity=opacity)
+            print(f"{GRN}[OK]{RST} Background opacity set to {WHT}{opacity}{RST} {DIM}(updated ~/.config/hyperion/themes/){RST}")
+        return 0
+
+    # Disable background image
+    if action in ("off", "none", "clear"):
+        set_env_key("HYPERION_BG_IMAGE", "off")
+        if wsl_env:
+            if not wt_settings:
+                print(f"{AMB}[hyperion]{RST} Windows Terminal settings.json not found.")
+                return 1
+            update_wt_background(wt_settings, backup_dir, disable=True)
+            print(f"{GRN}[OK]{RST} Background image disabled {DIM}(solid Hyperion Carbon dark canvas){RST}")
+        else:
+            _update_linux_bg_themes(disable=True)
+            print(f"{GRN}[OK]{RST} Background image disabled in ~/.config/hyperion/themes/")
+        return 0
+
+    # Reset to built-in default Hyperion-BG.jpg
+    if action in ("reset", "default"):
+        default_img = _find_default_wallpaper(win_paths)
+        if not default_img:
+            print(f"{RED}[ERROR]{RST} Default Hyperion-BG.jpg not found. Re-run ./install.sh to restore assets.")
+            return 1
+        reset_op = opacity if opacity is not None else 0.28
+        if wsl_env:
+            if not win_paths or not win_paths.get("user_wsl"):
+                print(f"{RED}[ERROR]{RST} Windows user profile unreachable via WSL interop.")
+                return 1
+            dst_wsl = Path(win_paths["user_wsl"]) / "Pictures/Wallpaper/Hyperion-BG.jpg"
+            dst_win = win_paths["user_win"].rstrip("\\") + "\\Pictures\\Wallpaper\\Hyperion-BG.jpg"
+            dst_wsl.parent.mkdir(parents=True, exist_ok=True)
+            if default_img.resolve() != dst_wsl.resolve():
+                shutil.copy2(default_img, dst_wsl)
+            if not wt_settings:
+                print(f"{AMB}[hyperion]{RST} Restored {dst_wsl}, but Windows Terminal settings.json was not found.")
+                return 1
+            update_wt_background(wt_settings, backup_dir, bg_win_path=dst_win, opacity=reset_op)
+            set_env_key("HYPERION_BG_IMAGE", dst_win)
+            set_env_key("HYPERION_BG_OPACITY", str(reset_op))
+            print(f"{GRN}[OK]{RST} Background restored to default {WHT}Hyperion-BG.jpg{RST} (opacity {reset_op}).")
+        else:
+            _update_linux_bg_themes(img_path=str(default_img), opacity=reset_op)
+            set_env_key("HYPERION_BG_IMAGE", str(default_img))
+            set_env_key("HYPERION_BG_OPACITY", str(reset_op))
+            print(f"{GRN}[OK]{RST} Background restored to default {WHT}{default_img}{RST} (opacity {reset_op}).")
+        return 0
+
+    # Pick image via native dialog or direct path
+    if action == "pick":
+        chosen = _pick_image_dialog(wsl_env)
+        if chosen is None:
+            return 1
+        if not chosen:
+            print(f"{DIM}[hyperion] Background selection cancelled.{RST}")
+            return 0
+        raw_img = chosen
+    else:
+        raw_img = " ".join(filtered)
+
+    src_img = _resolve_image_path(raw_img)
+    if not src_img:
+        return 1
+
+    ext = src_img.suffix.lower()
+    if wsl_env:
+        if not win_paths or not win_paths.get("user_wsl"):
+            print(f"{RED}[ERROR]{RST} Windows user profile unreachable via WSL interop.")
+            return 1
+        wall_dir = Path(win_paths["user_wsl"]) / "Pictures/Wallpaper"
+        wall_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"Hyperion-Custom{ext}"
+        dst_wsl = wall_dir / fname
+        dst_win = win_paths["user_win"].rstrip("\\") + f"\\Pictures\\Wallpaper\\{fname}"
+        if src_img.resolve() != dst_wsl.resolve():
+            shutil.copy2(src_img, dst_wsl)
+        if not wt_settings:
+            print(f"{AMB}[hyperion]{RST} Copied image to {dst_wsl}, but Windows Terminal settings.json was not found.")
+            return 1
+        _, eff_op = update_wt_background(wt_settings, backup_dir, bg_win_path=dst_win, opacity=opacity)
+        set_env_key("HYPERION_BG_IMAGE", dst_win)
+        if eff_op is not None:
+            set_env_key("HYPERION_BG_OPACITY", str(eff_op))
+        print(f"{GRN}[OK]{RST} Background updated to {WHT}{src_img.name}{RST} {DIM}(opacity {eff_op} · applied live in Windows Terminal){RST}")
+        return 0
+
+    wall_dir = CONF_DIR / "wallpapers"
+    wall_dir.mkdir(parents=True, exist_ok=True)
+    dst_linux = wall_dir / f"active{ext}"
+    if src_img.resolve() != dst_linux.resolve():
+        shutil.copy2(src_img, dst_linux)
+    _update_linux_bg_themes(img_path=str(dst_linux), opacity=opacity)
+    set_env_key("HYPERION_BG_IMAGE", str(dst_linux))
+    if opacity is not None:
+        set_env_key("HYPERION_BG_OPACITY", str(opacity))
+    print(f"{GRN}[OK]{RST} Background updated to {WHT}{dst_linux}{RST} {DIM}(themes updated in ~/.config/hyperion/themes/){RST}")
+    return 0
 
 
 def cmd_hud(args):
@@ -374,24 +987,54 @@ def cmd_doctor():
     o_up = probe_tcp(o_host, o_port)
     report("ok" if o_up else "warn", "Ollama endpoint", f"{o_host}:{o_port} ({'ONLINE' if o_up else 'standby'})")
 
-    # 8. Workspaces count
-    if WS_FILE.exists():
-        active = disabled = stale = 0
-        for raw in WS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+    # 8. Vault Engine & Workspaces count
+    gc_bin = shutil.which("gocryptfs")
+    fuse_ok = os.path.exists("/dev/fuse")
+    report(
+        "ok" if (gc_bin and fuse_ok) else "warn",
+        "Encrypted Vaults",
+        f"gocryptfs + /dev/fuse ready" if (gc_bin and fuse_ok) else f"gocryptfs={'ok' if gc_bin else 'missing'} · /dev/fuse={'ok' if fuse_ok else 'missing'}",
+    )
+    ws_src = Path(os.environ["HYPERION_CORE_MOUNT"]) / "workspaces.conf" if os.environ.get("HYPERION_CORE_MOUNT") else WS_FILE
+    if ws_src.exists():
+        active = disabled = vaults = stale = 0
+        for raw in ws_src.read_text(encoding="utf-8", errors="ignore").splitlines():
             if not raw.strip() or raw.lstrip().startswith("#"):
                 continue
             parts = raw.split("|")
             if len(parts) >= 4:
-                if not os.path.isdir(parts[2]):
+                is_vault = len(parts) >= 6 and parts[4] == "vault"
+                if is_vault:
+                    if not os.path.isdir(parts[5]):
+                        stale += 1
+                    else:
+                        vaults += 1
+                elif not os.path.isdir(parts[2]):
                     stale += 1
                 elif parts[3] == "1":
                     active += 1
                 else:
                     disabled += 1
         lvl = "warn" if stale else "ok"
-        report(lvl, "Workspaces (hws)", f"{active} enabled · {disabled} disabled · {stale} stale")
+        report(lvl, "Workspaces (hws)", f"{active} plain · {vaults} encrypted · {disabled} disabled · {stale} stale")
     else:
-        report("ok", "Workspaces (hws)", "0 registered")
+        report("ok", "Workspaces (hws)", "0 registered (or locked in core vault)")
+
+    # 9. Version & Release status
+    net_probe = env_map.get("HYPERION_NET_PROBE", "1") != "0"
+    if net_probe:
+        repo_slug = get_repo_slug(env_map)
+        remote = fetch_github_latest(repo_slug, timeout=3)
+        if remote and remote.get("version"):
+            rv = remote["version"]
+            if parse_semver(rv) > parse_semver(VERSION):
+                report("warn", "Version", f"v{VERSION} -> v{rv} available (run: hyperion update)")
+            else:
+                report("ok", "Version", f"v{VERSION} (up to date · {repo_slug})")
+        else:
+            report("ok", "Version", f"v{VERSION} (offline / check skipped)")
+    else:
+        report("ok", "Version", f"v{VERSION} (off-grid mode)")
 
     print(f"{BDR}{'─' * 62}{RST}")
     if issues == 0:
@@ -401,20 +1044,258 @@ def cmd_doctor():
     return 1
 
 
+def parse_semver(raw):
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", str(raw or ""))
+    if not m:
+        return (0, 0, 0)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def get_repo_slug(env_map=None):
+    env_map = env_map if env_map is not None else parse_env_file(ENV_FILE)
+    slug = (os.environ.get("HYPERION_REPO") or env_map.get("HYPERION_REPO") or DEFAULT_REPO).strip()
+    return slug.strip("/") or DEFAULT_REPO
+
+
+def fetch_github_latest(repo_slug, timeout=6):
+    headers = {"User-Agent": f"Hyperion-CLI/{VERSION}", "Accept": "application/vnd.github+json"}
+    # 1. Try official GitHub Releases API first
+    rel_url = f"https://api.github.com/repos/{repo_slug}/releases/latest"
+    try:
+        req = urllib.request.Request(rel_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            tag = str(data.get("tag_name") or "").strip()
+            ver = tag.lstrip("v")
+            if ver:
+                return {
+                    "version": ver,
+                    "tag": tag,
+                    "tarball_url": data.get("tarball_url") or f"https://github.com/{repo_slug}/archive/refs/tags/{tag}.tar.gz",
+                    "html_url": data.get("html_url") or f"https://github.com/{repo_slug}/releases/tag/{tag}",
+                    "source": "release",
+                }
+    except Exception:
+        pass
+
+    # 2. Fallback to raw VERSION file on main branch (before first Release tag is cut)
+    raw_url = f"https://raw.githubusercontent.com/{repo_slug}/main/VERSION"
+    try:
+        req = urllib.request.Request(raw_url, headers={"User-Agent": f"Hyperion-CLI/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            ver = resp.read().decode("utf-8", errors="ignore").strip().lstrip("v")
+            if ver:
+                return {
+                    "version": ver,
+                    "tag": "main",
+                    "tarball_url": f"https://github.com/{repo_slug}/archive/refs/heads/main.tar.gz",
+                    "html_url": f"https://github.com/{repo_slug}",
+                    "source": "branch",
+                }
+    except Exception:
+        pass
+    return None
+
+
+def _safe_extract_tar(tar_path, dest_dir):
+    dest_resolved = Path(dest_dir).resolve()
+    with tarfile.open(tar_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            target = (dest_resolved / member.name).resolve()
+            if not str(target).startswith(str(dest_resolved) + os.sep) and target != dest_resolved:
+                raise ValueError(f"Unsafe path in archive: {member.name}")
+        tf.extractall(dest_resolved)
+
+
+def _download_tarball(url, dest_path):
+    req = urllib.request.Request(url, headers={"User-Agent": f"Hyperion-CLI/{VERSION}"})
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        total = int(resp.headers.get("Content-Length") or 0)
+        done = 0
+        with open(dest_path, "wb") as out:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                out.write(chunk)
+                done += len(chunk)
+                if USE_COLOR:
+                    if total > 0:
+                        pct = int(min(100, (done * 100) / total))
+                        filled = int(round(20 * pct / 100.0))
+                        bar = f"{BLU}{'━' * filled}{BDR}{'─' * (20 - filled)}{RST}"
+                        sys.stdout.write(f"\r\033[2K  {BLU}↓{RST} Downloading {bar} {SLV}{pct:3d}%{RST} {DIM}({done / 1048576.0:.2f} MB){RST}")
+                    else:
+                        sys.stdout.write(f"\r\033[2K  {BLU}↓{RST} Downloading {DIM}{done / 1048576.0:.2f} MB...{RST}")
+                    sys.stdout.flush()
+    if USE_COLOR:
+        sys.stdout.write("\r\033[2K")
+        sys.stdout.flush()
+
+
 def cmd_update(args):
-    if not META_FILE.exists():
-        print(f"{AMB}[hyperion]{RST} Install metadata not found. Run ./install.sh --quick from your Hyperion repo.")
+    if any(a in ("-h", "--help", "help") for a in args):
+        print(
+            "Usage: hyperion update [--check] [--full] [--no-pull] [--force]\n"
+            "  --check    Check GitHub for newer releases/commits without modifying files\n"
+            "  --full     Also re-run Nerd Font & terminal theme setup steps\n"
+            "  --no-pull  Re-apply local repository files without pulling from GitHub\n"
+            "  --force    Update even if already on the latest version or repo has local edits"
+        )
+        return 0
+
+    check_only = "--check" in args or "-c" in args
+    full_mode = "--full" in args
+    no_pull = "--no-pull" in args
+    force = "--force" in args
+
+    env_map = parse_env_file(ENV_FILE)
+    repo_slug = get_repo_slug(env_map)
+    meta = {}
+    if META_FILE.exists():
+        try:
+            meta = json.loads(META_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+    repo_dir = Path(meta.get("repo_dir", "")) if meta.get("repo_dir") else None
+    has_git_repo = bool(repo_dir and (repo_dir / ".git").exists() and (repo_dir / "install.sh").is_file())
+
+    print(f"\n{WHT}HYPERION UPDATER{RST}  {DIM}v{VERSION} · github.com/{repo_slug}{RST}")
+    print(f"{BDR}{'─' * 62}{RST}")
+
+    remote = None if no_pull else fetch_github_latest(repo_slug, timeout=8)
+    remote_ver = remote["version"] if remote else ""
+    has_newer_ver = bool(remote_ver and parse_semver(remote_ver) > parse_semver(VERSION))
+
+    inst_flags = ["--quick", "--no-launch"]
+    if not full_mode:
+        inst_flags.extend(["--no-terminal", "--no-font"])
+
+    # Mode 1: Update from tracked Git clone
+    if has_git_repo:
+        commits_behind = 0
+        recent_commits = []
+        if not no_pull:
+            print(f"  {BLU}▸{RST} {SLV}Fetching latest commits & tags from origin...{RST}")
+            fetch_res = subprocess.run(
+                ["git", "-C", str(repo_dir), "fetch", "--tags", "--quiet"],
+                capture_output=True, text=True,
+            )
+            if fetch_res.returncode != 0:
+                print(f"  {AMB}!{RST} {DIM}git fetch failed ({fetch_res.stderr.strip() or 'offline'}).{RST}")
+            else:
+                cnt = subprocess.run(
+                    ["git", "-C", str(repo_dir), "rev-list", "--count", "HEAD..@{u}"],
+                    capture_output=True, text=True,
+                )
+                if cnt.returncode == 0 and cnt.stdout.strip().isdigit():
+                    commits_behind = int(cnt.stdout.strip())
+                if commits_behind > 0:
+                    lg = subprocess.run(
+                        ["git", "-C", str(repo_dir), "log", "--oneline", "-n", "6", "HEAD..@{u}"],
+                        capture_output=True, text=True,
+                    )
+                    if lg.returncode == 0:
+                        recent_commits = [ln.strip() for ln in lg.stdout.splitlines() if ln.strip()]
+
+        if check_only:
+            if has_newer_ver or commits_behind > 0:
+                target_lbl = f"v{remote_ver}" if has_newer_ver else f"+{commits_behind} commit(s) on main"
+                print(f"  {GRN}↑{RST} Update available: {DIM}v{VERSION}{RST} → {WHT}{target_lbl}{RST}")
+                for ln in recent_commits:
+                    print(f"    {DIM}· {ln}{RST}")
+                print(f"\n  Run {BLU}hyperion update{RST} to upgrade.\n")
+            else:
+                print(f"  {GRN}✓{RST} Hyperion is up to date ({WHT}v{VERSION}{RST}).\n")
+            return 0
+
+        if not no_pull and not force and not has_newer_ver and commits_behind == 0:
+            print(f"  {GRN}✓{RST} Already on the latest version ({WHT}v{VERSION}{RST}). {DIM}Use --force to reinstall.{RST}\n")
+            return 0
+
+        if not no_pull:
+            dirty = subprocess.run(
+                ["git", "-C", str(repo_dir), "status", "--porcelain"],
+                capture_output=True, text=True,
+            )
+            if dirty.returncode == 0 and dirty.stdout.strip() and not force:
+                print(f"  {AMB}!{RST} Local uncommitted changes detected in {DIM}{repo_dir}{RST}.")
+                print(f"    Commit/stash your changes first, or run {BLU}hyperion update --force{RST}.\n")
+                return 1
+            if commits_behind > 0 or has_newer_ver:
+                print(f"  {BLU}▸{RST} {SLV}Pulling updates ({commits_behind or 'latest'} change(s))...{RST}")
+                pull = subprocess.run(
+                    ["git", "-C", str(repo_dir), "pull", "--ff-only"],
+                    capture_output=True, text=True,
+                )
+                if pull.returncode != 0:
+                    print(f"  {RED}✗{RST} git pull --ff-only failed: {pull.stderr.strip()}")
+                    return 1
+                for ln in recent_commits:
+                    print(f"    {DIM}· {ln}{RST}")
+
+        print(f"  {BLU}▸{RST} {SLV}Applying Hyperion update...{RST}\n")
+        rc = subprocess.run(["bash", str(repo_dir / "install.sh")] + inst_flags).returncode
+        if rc == 0:
+            new_ver = read_installed_version()
+            _reload_hud_if_active()
+            print(f"  {GRN}✓{RST} Hyperion updated ({DIM}v{VERSION}{RST} → {WHT}v{new_ver}{RST}).\n")
+        return rc
+
+    # Mode 2: Standalone GitHub tarball auto-updater (works even if cloned repo was deleted)
+    if no_pull:
+        print(f"  {RED}✗{RST} Local repo directory not found; remove --no-pull to download directly from GitHub.\n")
         return 1
-    meta = json.loads(META_FILE.read_text(encoding="utf-8"))
-    repo_dir = Path(meta.get("repo_dir", ""))
-    installer = repo_dir / "install.sh"
-    if not installer.exists():
-        print(f"{AMB}[hyperion]{RST} Repo directory not found at {repo_dir}.")
+    if not remote:
+        print(f"  {RED}✗{RST} Unable to reach GitHub ({repo_slug}). Check your internet connection.\n")
         return 1
-    if (repo_dir / ".git").exists() and "--no-pull" not in args:
-        print(f"{BLU}[hyperion]{RST} Pulling latest changes in {repo_dir}...")
-        subprocess.run(["git", "-C", str(repo_dir), "pull", "--ff-only"], check=False)
-    return subprocess.run(["bash", str(installer), "--quick", "--no-launch"]).returncode
+
+    if check_only:
+        if has_newer_ver:
+            print(f"  {GRN}↑{RST} Update available: {DIM}v{VERSION}{RST} → {WHT}v{remote_ver}{RST} ({remote['html_url']})")
+            print(f"\n  Run {BLU}hyperion update{RST} to upgrade.\n")
+        else:
+            print(f"  {GRN}✓{RST} Hyperion is up to date ({WHT}v{VERSION}{RST}).\n")
+        return 0
+
+    if not has_newer_ver and not force:
+        print(f"  {GRN}✓{RST} Already on the latest release ({WHT}v{VERSION}{RST}). {DIM}Use --force to reinstall.{RST}\n")
+        return 0
+
+    with tempfile.TemporaryDirectory() as td:
+        tar_path = Path(td) / "hyperion-update.tar.gz"
+        extract_dir = Path(td) / "src"
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            _download_tarball(remote["tarball_url"], tar_path)
+            _safe_extract_tar(tar_path, extract_dir)
+        except Exception as exc:
+            print(f"  {RED}✗{RST} Download/extract failed: {exc}\n")
+            return 1
+
+        candidates = list(extract_dir.glob("*/install.sh"))
+        if not candidates:
+            print(f"  {RED}✗{RST} Invalid release archive: install.sh not found.\n")
+            return 1
+        unpacked_repo = candidates[0].parent
+        saved_repo_dir = meta.get("repo_dir", "")
+
+        rc = subprocess.run(["bash", str(unpacked_repo / "install.sh")] + inst_flags).returncode
+        if rc == 0:
+            # Keep previous repo_dir (or clear temp dir path) in install.meta
+            if META_FILE.exists():
+                try:
+                    new_meta = json.loads(META_FILE.read_text(encoding="utf-8"))
+                    new_meta["repo_dir"] = saved_repo_dir
+                    with open(META_FILE, "w", encoding="utf-8", newline="\n") as f:
+                        json.dump(new_meta, f, indent=2)
+                        f.write("\n")
+                except Exception:
+                    pass
+            new_ver = read_installed_version()
+            _reload_hud_if_active()
+            print(f"  {GRN}✓{RST} Hyperion updated via GitHub ({DIM}v{VERSION}{RST} → {WHT}v{new_ver}{RST}).\n")
+        return rc
 
 
 def cmd_uninstall(args):
@@ -430,20 +1311,242 @@ def cmd_uninstall(args):
     return 1
 
 
+def cmd_stealth(args):
+    sub = args[0] if args else "status"
+    env_map = parse_env_file(ENV_FILE)
+    vault_bin = LOCAL_BIN / "hyperion-vault"
+    core_cipher = HOME / ".local/share/.sysdata/.core"
+    stealth_on = env_map.get("HYPERION_STEALTH", "0") == "1"
+    core_init = (core_cipher / "gocryptfs.conf").is_file()
+
+    if sub in ("-h", "--help", "help"):
+        print(
+            "Usage:\n"
+            "  hyperion stealth status    Inspect stealth posture, home permissions & vault state\n"
+            "  hyperion stealth on        Enable stealth mode (vanilla shell on startup + lock all vaults)\n"
+            "  hyperion stealth off       Disable stealth mode (restore normal Hyperion auto-launch)\n"
+            "  hyperion stealth encrypt   Encrypt Hyperion core config & workspace registry (gocryptfs)\n"
+            "  hyperion stealth isolate   Guided dual-user isolation wizard (decoy default user + hidden operator)\n"
+            "  hyperion login             Authenticate through the cryptographic gate into Hyperion\n"
+            "  hyperion lock              Lock all active vaults & activate stealth mode immediately"
+        )
+        return 0
+
+    if sub == "status":
+        home_mode = oct(os.stat(HOME).st_mode & 0o777)
+        home_priv = (os.stat(HOME).st_mode & 0o077) == 0
+        gc_ok = bool(shutil.which("gocryptfs"))
+        fuse_ok = os.path.exists("/dev/fuse")
+        print(f"\n{WHT}HYPERION SECURITY & STEALTH{RST}")
+        print(f"{BDR}{'─' * 62}{RST}")
+        print(f"  {DIM}Stealth Mode    :{RST} {GRN + 'ACTIVE (vanilla decoy shell)' + RST if stealth_on else DIM + 'OFF (normal launch)' + RST}")
+        print(f"  {DIM}Core Vault      :{RST} {GRN + 'ENCRYPTED (gocryptfs)' + RST if core_init else AMB + 'not encrypted (run: hyperion stealth encrypt)' + RST}")
+        print(f"  {DIM}Home Perms      :{RST} {(GRN if home_priv else AMB)}{home_mode}{RST} {DIM}({'private' if home_priv else 'readable by other local users; chmod 700 recommended'}){RST}")
+        print(f"  {DIM}Vault Engine    :{RST} {SLV}gocryptfs={'ok' if gc_ok else 'missing'} · /dev/fuse={'ok' if fuse_ok else 'missing'}{RST}")
+        print(f"  {DIM}Off-Grid Mode   :{RST} {SLV}{'ON (zero outbound probes)' if env_map.get('HYPERION_NET_PROBE', '1') == '0' else 'OFF (online checks active)'}{RST}")
+        print(f"{BDR}{'─' * 62}{RST}")
+        print(f"  {DIM}Commands        :{RST} {BLU}hyperion stealth on|off|encrypt|isolate{RST}  ·  {BLU}hyperion login{RST}  ·  {BLU}hws lock <name>{RST}\n")
+        return 0
+
+    if sub == "on":
+        if vault_bin.is_file():
+            subprocess.run([str(vault_bin), "lock-all"], check=False)
+        set_env_key("HYPERION_STEALTH", "1")
+        for d in (CONF_DIR, HOME / ".local/share/.sysdata"):
+            if d.exists():
+                try:
+                    os.chmod(d, 0o700)
+                except Exception:
+                    pass
+        print(f"{GRN}[OK]{RST} Stealth mode enabled & active vaults locked.")
+        print(f"  {DIM}New terminals open as a vanilla shell with zero Hyperion trace.{RST}")
+        print(f"  {DIM}Enter Hyperion anytime with:{RST} {BLU}hyperion login{RST}")
+        if not core_init:
+            print(f"  {AMB}Tip:{RST} {DIM}Run{RST} {BLU}hyperion stealth encrypt{RST} {DIM}to encrypt your workspace list & enforce passphrase login.{RST}")
+        return 0
+
+    if sub == "off":
+        if core_init and vault_bin.is_file():
+            print(f"{BLU}[stealth]{RST} Verify core vault passphrase to disable stealth mode:")
+            res = subprocess.run([str(vault_bin), "core-unlock"], stdout=subprocess.DEVNULL)
+            if res.returncode != 0:
+                print(f"{RED}[ERROR]{RST} Passphrase verification failed. Stealth mode remains ON.")
+                return 1
+            subprocess.run([str(vault_bin), "core-lock"], check=False)
+        set_env_key("HYPERION_STEALTH", "0")
+        print(f"{GRN}[OK]{RST} Stealth mode disabled. Hyperion will launch normally on new terminals.")
+        return 0
+
+    if sub == "encrypt":
+        if not vault_bin.is_file():
+            print(f"{RED}[ERROR]{RST} {vault_bin} not found. Re-run ./install.sh first.")
+            return 1
+        rc = subprocess.run([str(vault_bin), "core-init"]).returncode
+        if rc != 0:
+            return rc
+        set_env_key("HYPERION_STEALTH", "1")
+        set_env_key("HYPERION_CORE_VAULT", "1")
+        # Remove plaintext workspaces.conf once safely copied into encrypted core vault
+        if WS_FILE.is_file():
+            WS_FILE.unlink()
+        print(f"{GRN}[OK]{RST} Core workspace registry encrypted & plaintext copy removed.")
+        print(f"  {DIM}Authenticate anytime via:{RST} {BLU}hyperion login{RST}")
+        return 0
+
+    if sub == "isolate":
+        return _cmd_stealth_isolate()
+
+    print("Usage: hyperion stealth [status | on | off | encrypt | isolate]")
+    return 1
+
+
+def _cmd_stealth_isolate():
+    """Guided dual-user isolation wizard (works on WSL 3/2/1 and all Linux distros)."""
+    if not sys.stdin.isatty():
+        print(f"{RED}[ERROR]{RST} 'hyperion stealth isolate' requires an interactive terminal.")
+        return 1
+
+    wsl_env = is_wsl()
+    decoy_user = os.environ.get("USER") or getpass.getuser() or "ubuntu"
+    meta = json.loads(META_FILE.read_text(encoding="utf-8")) if META_FILE.exists() else {}
+    repo_dir = Path(meta.get("repo_dir", "")) if meta.get("repo_dir") else Path.cwd()
+    if not (repo_dir / "install.sh").is_file():
+        print(f"{RED}[ERROR]{RST} Hyperion repository not found at {repo_dir}. Run from your Hyperion repo or re-run ./install.sh.")
+        return 1
+
+    print(f"\n{WHT}HYPERION DUAL-USER STEALTH ISOLATION{RST}")
+    print(f"{BDR}{'─' * 66}{RST}")
+    print(f"  {SLV}This wizard sets up OS-level UID isolation so:{RST}")
+    print(f"  {DIM}1.{RST} Normal login ({WHT}{'wsl' if wsl_env else 'default user'}{RST}) opens {WHT}{decoy_user}{RST} — a 100% vanilla Linux shell with zero Hyperion trace.")
+    print(f"  {DIM}2.{RST} A separate operator account ({WHT}chmod 700{RST}) owns Hyperion + encrypted gocryptfs vaults.")
+    print(f"  {DIM}3.{RST} Entering the operator account requires {WHT}username + vault passphrase{RST} via hyperion-gate.")
+    print(f"  {DIM}4.{RST} On logout, all encrypted vaults auto-unmount (zero plaintext left on disk).")
+    print(f"{BDR}{'─' * 66}{RST}\n")
+
+    op_user = input(f"  {BLU}›{RST} New hidden operator Linux username (e.g. kaze): ").strip()
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{1,24}", op_user):
+        print(f"  {RED}[ERROR]{RST} Invalid Linux username '{op_user}' (lowercase letters, digits, -, _).")
+        return 1
+    if op_user == decoy_user:
+        print(f"  {RED}[ERROR]{RST} Operator user must be different from default decoy user '{decoy_user}'.")
+        return 1
+
+    # Preview exact system commands before executing (explicit user approval required)
+    print(f"\n  {WHT}Planned System Actions:{RST}")
+    print(f"    {DIM}•{RST} sudo useradd -m -s /bin/bash {op_user}  (if not existing) & sudo passwd {op_user}")
+    print(f"    {DIM}•{RST} sudo chmod 700 /home/{op_user}  (blocks '{decoy_user}' from listing/reading operator home)")
+    print(f"    {DIM}•{RST} Install Hyperion into /home/{op_user} with encrypted core vault & mandatory auth gate")
+    if wsl_env:
+        print(f"    {DIM}•{RST} Ensure /etc/wsl.conf keeps [user] default={decoy_user}")
+    print(f"    {DIM}•{RST} Optional: remove Hyperion hooks from decoy user '{decoy_user}' (zero visible trace)\n")
+
+    confirm = input(f"  {AMB}›{RST} Proceed with dual-user isolation setup? [y/N]: ").strip().lower()
+    if confirm not in ("y", "yes"):
+        print(f"  {DIM}Cancelled. No system changes were made.{RST}\n")
+        return 0
+
+    # 1. Create operator user if missing
+    exists = subprocess.run(["id", op_user], capture_output=True).returncode == 0
+    if not exists:
+        if subprocess.run(["sudo", "useradd", "-m", "-s", "/bin/bash", op_user]).returncode != 0:
+            print(f"  {RED}[ERROR]{RST} Failed to create user {op_user}.")
+            return 1
+        print(f"  {BLU}▸{RST} Set Linux account password for {WHT}{op_user}{RST}:")
+        subprocess.run(["sudo", "passwd", op_user], check=False)
+
+    # 2. Enforce strict 0700 home permissions
+    subprocess.run(["sudo", "chmod", "700", f"/home/{op_user}"], check=True)
+    # Add operator to fuse group if it exists
+    if subprocess.run(["getent", "group", "fuse"], capture_output=True).returncode == 0:
+        subprocess.run(["sudo", "usermod", "-aG", "fuse", op_user], check=False)
+
+    # 3. Install Hyperion cleanly inside operator's home
+    print(f"  {BLU}▸{RST} Provisioning Hyperion inside /home/{op_user}...")
+    install_cmd = [
+        "sudo", "-u", op_user, "-H", "bash", str(repo_dir / "install.sh"),
+        "--quick", "--no-terminal", "--no-font", "--no-launch", "--user", op_user,
+    ]
+    if subprocess.run(install_cmd).returncode != 0:
+        print(f"  {RED}[ERROR]{RST} Failed to install Hyperion for {op_user}.")
+        return 1
+
+    # 4. Initialize encrypted core vault as operator & wire strict auth gate
+    print(f"\n  {BLU}▸{RST} Initializing encrypted core vault for {WHT}{op_user}{RST}:")
+    subprocess.run(["sudo", "-u", op_user, "-H", f"/home/{op_user}/.local/bin/hyperion", "stealth", "encrypt"], check=False)
+
+    gate_snippet = (
+        f"\n# >>> hyperion stealth gate >>>\n"
+        f'if [[ $- == *i* ]] && [ -z "${{TMUX:-}}" ] && [ -z "${{HYPERION_AUTH_SESSION:-}}" ] && [ -x "$HOME/.local/bin/hyperion-gate" ]; then\n'
+        f'    "$HOME/.local/bin/hyperion-gate" --strict\n'
+        f'    exit $?\n'
+        f"fi\n"
+        f"# <<< hyperion stealth gate <<<\n"
+    )
+    patch_py = (
+        "import sys; from pathlib import Path; p=Path(sys.argv[1]); g=sys.argv[2]; "
+        "t=p.read_text(encoding='utf-8',errors='ignore') if p.exists() else ''; "
+        "s='# >>> hyperion stealth gate >>>'; e='# <<< hyperion stealth gate <<<'; "
+        "lines=t.splitlines(); out=[]; i=0\n"
+        "while i<len(lines):\n"
+        "  if lines[i].strip()==s:\n"
+        "    i+=1\n"
+        "    while i<len(lines) and lines[i].strip()!=e: i+=1\n"
+        "    i+=1; continue\n"
+        "  out.append(lines[i]); i+=1\n"
+        "p.write_text(g.lstrip('\\n') + '\\n' + '\\n'.join(out) + '\\n', encoding='utf-8')\n"
+    )
+    subprocess.run(["sudo", "-u", op_user, "python3", "-c", patch_py, f"/home/{op_user}/.bashrc", gate_snippet], check=True)
+    subprocess.run(["sudo", "chmod", "700", f"/home/{op_user}"], check=True)
+
+    # 5. Optional: remove Hyperion traces from decoy user
+    clean_decoy = input(f"\n  {BLU}›{RST} Remove Hyperion hooks & binaries from default decoy user '{decoy_user}'? [Y/n]: ").strip().lower()
+    if clean_decoy in ("", "y", "yes"):
+        uninst = repo_dir / "uninstall.sh"
+        if uninst.is_file():
+            subprocess.run(["bash", str(uninst), "-y"], check=False)
+
+    print(f"\n{BDR}┌─{RST} {GRN}DUAL-USER STEALTH READY{RST} {BDR}{'─' * 40}┐{RST}")
+    print(f"{BDR}│{RST}  Decoy shell      {WHT}{decoy_user}{RST} {DIM}(normal {'wsl' if wsl_env else 'login'} -> vanilla Linux, zero Hyperion trace){RST}")
+    if wsl_env:
+        print(f"{BDR}│{RST}  Enter Hyperion   {BLU}wsl -u {op_user}{RST} {DIM}(prompts username + vault passphrase){RST}")
+    print(f"{BDR}│{RST}  Linux / TTY      {BLU}su - {op_user}{RST} {DIM}(works on Ubuntu, Arch, Fedora, Debian, Alpine){RST}")
+    print(f"{BDR}│{RST}  Hardening tip    {AMB}Verify '{op_user}' login works, then grant sudo to '{op_user}'{RST}")
+    print(f"{BDR}│{RST}                   {DIM}and optionally remove '{decoy_user}' from sudo/wheel group.{RST}")
+    print(f"{BDR}└{'─' * 66}┘{RST}\n")
+    return 0
+
+
+def cmd_login():
+    gate = LOCAL_BIN / "hyperion-gate"
+    if not gate.is_file():
+        print(f"{RED}[ERROR]{RST} {gate} not found. Re-run ./install.sh first.")
+        return 1
+    os.execv(str(gate), [str(gate)])
+
+
 def cmd_help():
     print(f"""
 {WHT}HYPERION{RST} {DIM}v{VERSION} — Sovereign Terminal Workspace & Telemetry HUD{RST}
 
 {SLV}Usage:{RST}
-  hyperion launch                  Start a Hyperion tmux session with telemetry HUD
-  hyperion reload                  Reload hyperion.env and hot-restart the top HUD pane
-  hyperion hud [toggle|on|off]     Toggle fullscreen zoom or default HUD auto-launch
-  hyperion config [list|get|set|edit]
-                                   Inspect or update ~/.config/hyperion/hyperion.env
-  hyperion doctor                  Run environment, font, clipboard & Ollama diagnostics
-  hyperion update [--no-pull]      Update Hyperion from its cloned repository
-  hyperion uninstall [--purge]     Cleanly remove Hyperion and restore shell configs
-  hyperion version                 Show version
+  hyperion user [<name> | --reset]            Change operator name live (HUD + prompt)
+  hyperion host [<name> | --device <n> | --reset]
+                                              Change host/server or workstation device name live
+  hyperion bg [pick | <image> | opacity <v> | off | reset]
+                                              Change terminal background image & opacity live
+  hyperion stealth [status|on|off|encrypt|isolate]
+                                              Hide Hyperion behind decoy shell & encrypted auth gate
+  hyperion login                              Authenticate into stealth Hyperion session
+  hyperion lock                               Immediately lock all project vaults & enable stealth
+  hyperion update [--check | --full | --force]
+                                              Check or self-update Hyperion from GitHub
+  hyperion launch                             Start a Hyperion tmux session with telemetry HUD
+  hyperion reload                             Reload hyperion.env and hot-restart the top HUD pane
+  hyperion hud [toggle|on|off]                Toggle fullscreen zoom or default HUD auto-launch
+  hyperion config [list|get|set|edit]         Inspect or update ~/.config/hyperion/hyperion.env
+  hyperion doctor                             Run environment, font, clipboard & Ollama diagnostics
+  hyperion uninstall [--purge]                Cleanly remove Hyperion and restore shell configs
+  hyperion version                            Show installed version
 """)
     return 0
 
@@ -456,8 +1559,20 @@ def main():
     if cmd in ("help", "-h", "--help"):
         return cmd_help()
     if cmd in ("version", "-v", "--version"):
-        print(f"hyperion {VERSION}")
+        print(f"Hyperion v{VERSION}")
         return 0
+    if cmd == "user":
+        return cmd_user(rest)
+    if cmd == "host":
+        return cmd_host(rest)
+    if cmd in ("bg", "background", "wallpaper"):
+        return cmd_bg(rest)
+    if cmd == "stealth":
+        return cmd_stealth(rest)
+    if cmd == "lock":
+        return cmd_stealth(["on"])
+    if cmd == "login":
+        return cmd_login()
     if cmd == "launch":
         launcher = LOCAL_BIN / "hyperion-launch.sh"
         if launcher.is_file():
@@ -472,7 +1587,7 @@ def main():
         return cmd_config(rest)
     if cmd == "doctor":
         return cmd_doctor()
-    if cmd == "update":
+    if cmd in ("update", "upgrade"):
         return cmd_update(rest)
     if cmd == "uninstall":
         return cmd_uninstall(rest)

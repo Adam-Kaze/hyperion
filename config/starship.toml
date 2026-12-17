@@ -1,7 +1,7 @@
 add_newline = true
 
 format = """
-[┌─](bold #30363D) $username$hostname [·](#484F58) ${env_var.HYPERION_DIR}$git_branch$git_status$python$golang $fill $status$cmd_duration$time
+[┌─](bold #30363D) ${env_var.HYPERION_PROMPT_USER}${env_var.HYPERION_PROMPT_HOST} [·](#484F58) ${env_var.HYPERION_DIR}$git_branch$git_status$python$golang $fill $status$cmd_duration$time
 [└─](bold #30363D)$character"""
 
 [fill]
@@ -9,14 +9,20 @@ symbol = "─"
 style = "#21262D"
 
 [username]
-show_always = true
-style_user = "bold #F0F6FC"
-format = "[$user]($style)"
+disabled = true
+
+[env_var.HYPERION_PROMPT_USER]
+variable = "HYPERION_PROMPT_USER"
+style = "bold #F0F6FC"
+format = "[$env_value]($style)"
 
 [hostname]
-ssh_only = false
+disabled = true
+
+[env_var.HYPERION_PROMPT_HOST]
+variable = "HYPERION_PROMPT_HOST"
 style = "#8B949E"
-format = "[@$hostname]($style)"
+format = "[@$env_value]($style)"
 
 [directory]
 disabled = true

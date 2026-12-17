@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import base64
 import getpass
+import json
 import os
 import platform
 import re
@@ -86,8 +87,8 @@ while ($true) {
 
     $line = [string]::Format(
       [System.Globalization.CultureInfo]::InvariantCulture,
-      "{0:F1}|{1:F0}|{2:F0}|{3:F0}|{4:F0}",
-      $cpu, $used, $tot, $rx, $tx
+      "{0:F1}|{1:F0}|{2:F0}|{3:F0}|{4:F0}|{5}",
+      $cpu, $used, $tot, $rx, $tx, $env:COMPUTERNAME
     )
     [Console]::WriteLine($line)
   } catch {}
@@ -107,6 +108,29 @@ def get_operator_name():
         return getpass.getuser().upper()
     except Exception:
         return "USER"
+
+
+def get_host_name():
+    env_host = os.environ.get("HYPERION_HOST", "").strip()
+    if env_host:
+        return env_host.upper()
+    return socket.gethostname().upper()
+
+
+def get_device_name():
+    env_dev = os.environ.get("HYPERION_DEVICE", "").strip()
+    if env_dev:
+        return env_dev.upper()
+    meta_path = os.path.expanduser("~/.config/hyperion/install.meta")
+    if os.path.exists(meta_path):
+        try:
+            with open(meta_path, encoding="utf-8") as f:
+                dev = json.load(f).get("device_name", "").strip()
+            if dev:
+                return dev.upper()
+        except Exception:
+            pass
+    return socket.gethostname().upper()
 
 
 def parse_ollama_endpoint():
@@ -165,6 +189,7 @@ class WindowsHostMonitor:
             "mem_tot_kb": 1.0,
             "rx": 0.0,
             "tx": 0.0,
+            "device": "",
         }
         self.proc = None
 
@@ -194,16 +219,19 @@ class WindowsHostMonitor:
                         if self.stop_evt.is_set():
                             break
                         parts = raw.strip().split("|")
-                        if len(parts) != 5:
+                        if len(parts) < 5:
                             continue
                         try:
-                            vals = [float(p.replace(",", ".")) for p in parts]
+                            vals = [float(p.replace(",", ".")) for p in parts[:5]]
+                            dev_name = parts[5].strip().upper() if len(parts) >= 6 and parts[5].strip() else ""
                             with self.lock:
                                 self.data["cpu"] = max(0.0, min(100.0, vals[0]))
                                 self.data["mem_used_kb"] = vals[1]
                                 self.data["mem_tot_kb"] = max(1.0, vals[2])
                                 self.data["rx"] = max(0.0, vals[3])
                                 self.data["tx"] = max(0.0, vals[4])
+                                if dev_name:
+                                    self.data["device"] = dev_name
                                 self.ready = True
                             restarts = 0
                         except Exception:
@@ -465,7 +493,8 @@ def main():
     sys.stdout.flush()
 
     user = get_operator_name()
-    host = socket.gethostname().upper()
+    host = get_host_name()
+    base_device = get_device_name()
     prev_tot, prev_idl = read_linux_cpu()
     prev_rx, prev_tx = read_linux_net()
     prev_t = time.time()
@@ -554,12 +583,18 @@ def main():
             else:
                 col4_r2 = f"  {DIM}AI  {RST} {oll_str}"
 
-            # Slogan centered under HYPERION
-            title_txt = os.environ.get("HYPERION_TITLE", "HYPERION").strip() or "HYPERION"
-            sub_raw = os.environ.get("HYPERION_SUBTITLE", "SOVEREIGN OFF-GRID MAINFRAME").strip()
+            # Slogan centered under HYPERION & dynamic device workstation header
+            active_device = (
+                os.environ.get("HYPERION_DEVICE", "").strip().upper()
+                or hdata.get("device")
+                or base_device
+            )
+            custom_title = os.environ.get("HYPERION_TITLE", "").strip()
+            title_txt = custom_title if custom_title else f"{active_device} · WORKSTATION"
+            sub_raw = os.environ.get("HYPERION_SUBTITLE", "SOVEREIGN OFF-GRID MAINFRAME · K'ZE SECURITY LAB").strip()
             slogan_wide = " ".join(sub_raw)
             slogan_med = sub_raw
-            slogan_short = title_txt
+            slogan_short = "K'ZE SECURITY LAB"
 
             if len(slogan_wide) <= iw - 4:
                 slogan = slogan_wide

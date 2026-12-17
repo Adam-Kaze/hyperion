@@ -1,0 +1,26 @@
+name: Feature Request
+description: Propose a new capability or UX improvement for Hyperion
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow gap does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the CLI command, HUD behavior, or configuration design you envision.
+    validations:
+      required: true
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Architecture alignment
+      options:
+        - label: Compatible with Bash + Python 3 stdlib (zero external Python dependencies)
+        - label: Respects off-grid / OPSEC principles (no mandatory cloud telemetry)

@@ -11,5 +11,5 @@ fi
 HUD_PANE=$(tmux list-panes -F '#{pane_id} #{@is_hud}' | awk '$2=="1"{print $1; exit}')
 if [ -n "$HUD_PANE" ]; then
     tmux respawn-pane -k -t "$HUD_PANE" \
-        'bash -c '\''unset HYPERION_USER HYPERION_TITLE HYPERION_SUBTITLE HYPERION_LAB_NAME HYPERION_NET_PROBE; set -a; [ -f "$HOME/.config/hyperion/hyperion.env" ] && source "$HOME/.config/hyperion/hyperion.env"; set +a; exec python3 "$HOME/.local/bin/hyperion-top.py"'\'''
+        'bash -c '\''unset HYPERION_USER HYPERION_HOST HYPERION_DEVICE HYPERION_TITLE HYPERION_SUBTITLE HYPERION_LAB_NAME HYPERION_NET_PROBE; set -a; [ -f "$HOME/.config/hyperion/hyperion.env" ] && source "$HOME/.config/hyperion/hyperion.env"; set +a; exec python3 "$HOME/.local/bin/hyperion-top.py"'\'''
 fi

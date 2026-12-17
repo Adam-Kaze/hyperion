@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Hyperion Cryptographic Auth Gate for Stealth & Isolated Operator Logins."""
+
+import getpass
+import hmac
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+HOME = Path.home()
+CONF_DIR = HOME / ".config/hyperion"
+ENV_FILE = CONF_DIR / "hyperion.env"
+LOCAL_BIN = HOME / ".local/bin"
+CORE_CIPHER = HOME / ".local/share/.sysdata/.core"
+
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+BDR = "\033[38;2;48;54;61m" if USE_COLOR else ""
+DIM = "\033[38;2;110;118;129m" if USE_COLOR else ""
+WHT = "\033[1;38;2;240;246;252m" if USE_COLOR else ""
+BLU = "\033[38;2;108;182;255m" if USE_COLOR else ""
+GRN = "\033[38;2;86;211;100m" if USE_COLOR else ""
+AMB = "\033[38;2;227;179;65m" if USE_COLOR else ""
+RED = "\033[38;2;248;81;73m" if USE_COLOR else ""
+RST = "\033[0m" if USE_COLOR else ""
+
+
+def read_expected_users():
+    allowed = set()
+    os_u = os.environ.get("USER") or getpass.getuser()
+    if os_u:
+        allowed.add(os_u.strip().lower())
+    if ENV_FILE.is_file():
+        for raw in ENV_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = raw.strip()
+            if s.startswith("HYPERION_USER="):
+                val = s.split("=", 1)[1].strip().strip('"').strip("'")
+                if val:
+                    allowed.add(val.lower())
+    return allowed
+
+
+def main():
+    enforce_exit = "--strict" in sys.argv
+    vault_bin = LOCAL_BIN / "hyperion-vault"
+    launch_bin = LOCAL_BIN / "hyperion-launch.sh"
+
+    if not launch_bin.is_file():
+        print(f"{RED}[ERROR]{RST} Hyperion launcher not found at {launch_bin}.", file=sys.stderr)
+        return 1
+
+    has_core_vault = (CORE_CIPHER / "gocryptfs.conf").is_file()
+    allowed_users = read_expected_users()
+
+    print()
+    print(f"{BDR}┌─{RST} {WHT}AUTH GATE{RST} {BDR}{'─' * 42}┐{RST}")
+    print(f"{BDR}│{RST}  {DIM}Encrypted Session Verification Required          {RST}{BDR}│{RST}")
+    print(f"{BDR}└{'─' * 53}┘{RST}")
+
+    core_mount = ""
+    authenticated = False
+
+    for attempt in range(1, 4):
+        try:
+            entered_user = input(f"  {BLU}›{RST} Username: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print(f"\n  {AMB}Authentication aborted.{RST}\n")
+            return 1
+
+        user_ok = any(hmac.compare_digest(entered_user, u) for u in allowed_users)
+        if not user_ok:
+            # Always prompt dummy password so username validity is not leaked by timing/flow
+            try:
+                getpass.getpass(f"  {BLU}›{RST} Passphrase: ")
+            except (EOFError, KeyboardInterrupt):
+                print(f"\n  {AMB}Authentication aborted.{RST}\n")
+                return 1
+            print(f"  {RED}✗{RST} Access denied ({attempt}/3).")
+            continue
+
+        if has_core_vault and vault_bin.is_file():
+            res = subprocess.run(
+                [str(vault_bin), "core-unlock"],
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            if res.returncode == 0:
+                core_mount = res.stdout.strip()
+                authenticated = True
+                break
+            print(f"  {RED}✗{RST} Invalid passphrase ({attempt}/3).")
+        else:
+            # Fallback if core gocryptfs vault hasn't been initialized yet:
+            # verify via OS PAM (`su`) or warn user to run `hyperion stealth encrypt`
+            print(
+                f"  {AMB}!{RST} {DIM}Core vault not encrypted yet. Run 'hyperion stealth encrypt' to enforce cryptographic unlock.{RST}"
+            )
+            authenticated = True
+            break
+
+    if not authenticated:
+        print(f"\n  {RED}Maximum attempts reached. Session locked.{RST}\n")
+        return 1
+
+    env = dict(os.environ)
+    env["HYPERION_AUTH_SESSION"] = "1"
+    env["HYPERION_STEALTH_BYPASS"] = "1"
+    if core_mount:
+        env["HYPERION_CORE_MOUNT"] = core_mount
+
+    try:
+        rc = subprocess.run([str(launch_bin)], env=env).returncode
+    finally:
+        # Zero-trace cleanup: lock all unlocked project vaults + core vault immediately on exit
+        if vault_bin.is_file():
+            subprocess.run([str(vault_bin), "lock-all", "--lazy", "--quiet"], check=False)
+            if has_core_vault:
+                subprocess.run([str(vault_bin), "core-lock"], check=False)
+
+    return rc if not enforce_exit else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

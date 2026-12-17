@@ -1,0 +1,486 @@
+#!/usr/bin/env python3
+"""Hyperion Encrypted Vault Engine (gocryptfs + Python 3 stdlib, zero plaintext traces)."""
+
+import hashlib
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HOME = Path.home()
+CONF_DIR = HOME / ".config/hyperion"
+VAULT_STORE = HOME / ".local/share/.sysdata"
+CORE_CIPHER = VAULT_STORE / ".core"
+CORE_MOUNT_BASE = Path(f"/run/user/{os.getuid()}/.hws") if hasattr(os, "getuid") and os.path.isdir(f"/run/user/{os.getuid()}") else HOME / ".cache/.hws-run"
+SESS_DIR = CORE_MOUNT_BASE / "sessions"
+
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+DIM = "\033[38;2;110;118;129m" if USE_COLOR else ""
+WHT = "\033[1;38;2;240;246;252m" if USE_COLOR else ""
+BLU = "\033[38;2;108;182;255m" if USE_COLOR else ""
+GRN = "\033[38;2;86;211;100m" if USE_COLOR else ""
+AMB = "\033[38;2;227;179;65m" if USE_COLOR else ""
+RED = "\033[38;2;248;81;73m" if USE_COLOR else ""
+RST = "\033[0m" if USE_COLOR else ""
+
+
+def ensure_private_dir(path):
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except Exception:
+        pass
+
+
+def check_prereqs():
+    if not shutil.which("gocryptfs"):
+        print(
+            f"{RED}[ERROR]{RST} 'gocryptfs' is not installed.\n"
+            f"  Install it via your package manager (e.g. {BLU}sudo apt install gocryptfs{RST} / "
+            f"{BLU}sudo pacman -S gocryptfs{RST} / {BLU}sudo dnf install gocryptfs{RST}).",
+            file=sys.stderr,
+        )
+        return False
+    if not os.path.exists("/dev/fuse"):
+        print(
+            f"{RED}[ERROR]{RST} /dev/fuse is unavailable in this environment.\n"
+            f"  Encrypted vaults require FUSE (available on WSL 3/2 and native Linux; "
+            f"containers need --device /dev/fuse).",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
+def is_mounted(mount_path):
+    """Zero-fork mountpoint check via /proc/mounts (works on every Linux distro)."""
+    target = os.path.realpath(str(mount_path))
+    try:
+        with open("/proc/mounts", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2:
+                    mnt = parts[1].replace("\\040", " ").replace("\\011", "\t")
+                    if os.path.realpath(mnt) == target:
+                        return True
+    except Exception:
+        pass
+    return False
+
+
+def unmount_path(mount_path, lazy=False):
+    mp = str(mount_path)
+    if not is_mounted(mp):
+        return True
+    cmds = []
+    if shutil.which("fusermount3"):
+        cmds.append(["fusermount3", "-uz" if lazy else "-u", mp])
+    if shutil.which("fusermount"):
+        cmds.append(["fusermount", "-uz" if lazy else "-u", mp])
+    if shutil.which("umount"):
+        cmds.append(["umount", "-l", mp] if lazy else ["umount", mp])
+    for cmd in cmds:
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0:
+            return True
+    return not is_mounted(mp)
+
+
+def safe_rmdir(path):
+    p = Path(path)
+    if p.exists() and not is_mounted(p):
+        try:
+            p.rmdir()
+        except OSError:
+            pass
+
+
+def opaque_id(seed=None):
+    if seed:
+        return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
+    return secrets.token_hex(6)
+
+
+def mount_path_for(cipher_dir):
+    cid = Path(cipher_dir).name
+    return CORE_MOUNT_BASE / "m" / cid
+
+
+def track_session(session_id, cipher_dir, mount_dir):
+    if not session_id:
+        return
+    ensure_private_dir(SESS_DIR)
+    sf = SESS_DIR / f"{session_id}.mounts"
+    entry = f"{cipher_dir}|{mount_dir}"
+    existing = sf.read_text(encoding="utf-8", errors="ignore").splitlines() if sf.exists() else []
+    if entry not in existing:
+        existing.append(entry)
+        with open(sf, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(existing) + "\n")
+        try:
+            os.chmod(sf, 0o600)
+        except Exception:
+            pass
+
+
+def untrack_mount(mount_dir):
+    if not SESS_DIR.exists():
+        return
+    target = str(mount_dir)
+    for sf in SESS_DIR.glob("*.mounts"):
+        lines = sf.read_text(encoding="utf-8", errors="ignore").splitlines()
+        kept = [ln for ln in lines if not ln.endswith(f"|{target}")]
+        if len(kept) != len(lines):
+            if kept:
+                with open(sf, "w", encoding="utf-8", newline="\n") as f:
+                    f.write("\n".join(kept) + "\n")
+            else:
+                sf.unlink(missing_ok=True)
+
+
+def mount_in_use_by_other_session(mount_dir, closing_session):
+    if not SESS_DIR.exists():
+        return False
+    target = str(mount_dir)
+    for sf in SESS_DIR.glob("*.mounts"):
+        sid = sf.stem
+        if sid == closing_session:
+            continue
+        # Prune stale PID-based session files whose process is gone
+        if sid.startswith("shell-"):
+            pid_s = sid[len("shell-"):]
+            if pid_s.isdigit() and not os.path.exists(f"/proc/{pid_s}"):
+                sf.unlink(missing_ok=True)
+                continue
+        lines = sf.read_text(encoding="utf-8", errors="ignore").splitlines()
+        if any(ln.endswith(f"|{target}") for ln in lines):
+            return True
+    return False
+
+
+def cmd_init(args):
+    """Initialize a new opaque encrypted vault directory and print cipher|mount."""
+    if not check_prereqs():
+        return 1
+    label = args[0] if args else "project"
+    ensure_private_dir(VAULT_STORE)
+    cid = opaque_id()
+    cipher_dir = VAULT_STORE / cid
+    ensure_private_dir(cipher_dir)
+    mnt_dir = mount_path_for(cipher_dir)
+
+    print(f"{BLU}[vault]{RST} Initializing AES-256-GCM encrypted vault for {WHT}{label}{RST}...", file=sys.stderr)
+    res = subprocess.run(["gocryptfs", "-q", "-init", str(cipher_dir)])
+    if res.returncode != 0:
+        shutil.rmtree(cipher_dir, ignore_errors=True)
+        return res.returncode
+    # Output machine-readable cipher|mount to stdout
+    print(f"{cipher_dir}|{mnt_dir}")
+    return 0
+
+
+def cmd_migrate(args):
+    """Encrypt an existing plaintext directory into a new gocryptfs vault safely."""
+    if len(args) < 2:
+        print("Usage: hyperion-vault migrate <workspace_name> <plaintext_dir> [--keep-plain]", file=sys.stderr)
+        return 1
+    if not check_prereqs():
+        return 1
+    name = args[0]
+    src_dir = Path(os.path.expanduser(args[1])).resolve()
+    keep_plain = "--keep-plain" in args
+    if not src_dir.is_dir():
+        print(f"{RED}[ERROR]{RST} Source directory not found: {src_dir}", file=sys.stderr)
+        return 1
+
+    ensure_private_dir(VAULT_STORE)
+    cid = opaque_id()
+    cipher_dir = VAULT_STORE / cid
+    ensure_private_dir(cipher_dir)
+    mnt_dir = mount_path_for(cipher_dir)
+    ensure_private_dir(mnt_dir)
+
+    print(f"{BLU}[vault]{RST} Set a passphrase to encrypt workspace {WHT}{name}{RST}:", file=sys.stderr)
+    init_res = subprocess.run(["gocryptfs", "-q", "-init", str(cipher_dir)])
+    if init_res.returncode != 0:
+        shutil.rmtree(cipher_dir, ignore_errors=True)
+        safe_rmdir(mnt_dir)
+        return init_res.returncode
+
+    print(f"{BLU}[vault]{RST} Unlocking newly created vault to migrate files...", file=sys.stderr)
+    mnt_res = subprocess.run(["gocryptfs", "-q", str(cipher_dir), str(mnt_dir)])
+    if mnt_res.returncode != 0:
+        shutil.rmtree(cipher_dir, ignore_errors=True)
+        safe_rmdir(mnt_dir)
+        return mnt_res.returncode
+
+    try:
+        # Copy all files including hidden dotfiles, preserving permissions & symlinks
+        for item in src_dir.iterdir():
+            dst = mnt_dir / item.name
+            if item.is_symlink():
+                os.symlink(os.readlink(item), dst)
+            elif item.is_dir():
+                shutil.copytree(item, dst, symlinks=True)
+            else:
+                shutil.copy2(item, dst)
+        # Basic verification: top-level entry count matches
+        src_count = sum(1 for _ in src_dir.iterdir())
+        dst_count = sum(1 for _ in mnt_dir.iterdir())
+        if src_count != dst_count:
+            raise RuntimeError(f"Entry count mismatch after copy ({dst_count} != {src_count})")
+    except Exception as exc:
+        print(f"{RED}[ERROR]{RST} Migration failed (original directory preserved untouched): {exc}", file=sys.stderr)
+        unmount_path(mnt_dir, lazy=True)
+        safe_rmdir(mnt_dir)
+        shutil.rmtree(cipher_dir, ignore_errors=True)
+        return 1
+
+    # Unmount cleanly so vault starts locked until unlocked in session
+    unmount_path(mnt_dir)
+    safe_rmdir(mnt_dir)
+
+    if not keep_plain:
+        shutil.rmtree(src_dir)
+        print(f"{GRN}[OK]{RST} Plaintext directory encrypted & removed (zero plaintext remaining).", file=sys.stderr)
+    else:
+        print(f"{AMB}[!]{RST} Vault created; original plaintext kept at {src_dir} (--keep-plain).", file=sys.stderr)
+
+    print(f"{cipher_dir}|{mnt_dir}")
+    return 0
+
+
+def cmd_unlock(args):
+    """Unlock a gocryptfs vault for the current session (0ms no-op if already unlocked)."""
+    if len(args) < 2:
+        print("Usage: hyperion-vault unlock <cipher_dir> <mount_dir> [session_id] [label]", file=sys.stderr)
+        return 1
+    cipher_dir = Path(args[0])
+    mnt_dir = Path(args[1])
+    session_id = args[2] if len(args) >= 3 else ""
+    label = args[3] if len(args) >= 4 else cipher_dir.name
+
+    if not cipher_dir.is_dir() or not (cipher_dir / "gocryptfs.conf").is_file():
+        print(f"{RED}[ERROR]{RST} Encrypted vault missing or corrupted: {cipher_dir}", file=sys.stderr)
+        return 1
+
+    if is_mounted(mnt_dir):
+        track_session(session_id, cipher_dir, mnt_dir)
+        return 0
+
+    if not check_prereqs():
+        return 1
+
+    ensure_private_dir(mnt_dir.parent)
+    ensure_private_dir(mnt_dir)
+    print(f"{AMB}[vault]{RST} Workspace {WHT}{label}{RST} is locked — enter passphrase (valid for this session):", file=sys.stderr)
+    res = subprocess.run(["gocryptfs", "-q", str(cipher_dir), str(mnt_dir)])
+    if res.returncode != 0:
+        safe_rmdir(mnt_dir)
+        return res.returncode
+
+    track_session(session_id, cipher_dir, mnt_dir)
+    print(f"{GRN}[vault]{RST} Unlocked {WHT}{label}{RST} for active session.", file=sys.stderr)
+    return 0
+
+
+def cmd_lock(args):
+    """Unmount and lock a mounted vault, removing the empty mountpoint."""
+    if not args:
+        print("Usage: hyperion-vault lock <mount_dir> [--lazy]", file=sys.stderr)
+        return 1
+    mnt_dir = Path(args[0])
+    lazy = "--lazy" in args
+    if not is_mounted(mnt_dir):
+        safe_rmdir(mnt_dir)
+        untrack_mount(mnt_dir)
+        return 0
+    if unmount_path(mnt_dir, lazy=lazy):
+        safe_rmdir(mnt_dir)
+        untrack_mount(mnt_dir)
+        return 0
+    print(
+        f"{AMB}[!]{RST} Vault busy ({mnt_dir}). Close open processes/editors inside it or pass --lazy.",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def cmd_lock_all(args):
+    """Lock all mounted Hyperion vaults under the private mount root."""
+    lazy = "--lazy" in args
+    mnt_root = CORE_MOUNT_BASE / "m"
+    locked = 0
+    failed = 0
+    if mnt_root.is_dir():
+        for mp in sorted(mnt_root.iterdir()):
+            if is_mounted(mp):
+                if unmount_path(mp, lazy=lazy):
+                    safe_rmdir(mp)
+                    untrack_mount(mp)
+                    locked += 1
+                else:
+                    failed += 1
+    if SESS_DIR.is_dir() and failed == 0:
+        for sf in SESS_DIR.glob("*.mounts"):
+            sf.unlink(missing_ok=True)
+    if "--quiet" not in args:
+        if failed:
+            print(f"{AMB}[vault]{RST} Locked {locked} vault(s); {failed} busy.", file=sys.stderr)
+        elif locked:
+            print(f"{GRN}[vault]{RST} Locked {locked} active vault(s) (zero plaintext left).", file=sys.stderr)
+    return 1 if failed else 0
+
+
+def cmd_session_cleanup(args):
+    """Auto-lock vaults owned by a closing session if no other session uses them."""
+    if not args:
+        return 0
+    sid = args[0]
+    sf = SESS_DIR / f"{sid}.mounts"
+    if not sf.is_file():
+        return 0
+    lines = sf.read_text(encoding="utf-8", errors="ignore").splitlines()
+    sf.unlink(missing_ok=True)
+    for ln in lines:
+        if "|" not in ln:
+            continue
+        _, mnt = ln.split("|", 1)
+        if not mount_in_use_by_other_session(mnt, sid):
+            if is_mounted(mnt):
+                if not unmount_path(mnt, lazy=False):
+                    unmount_path(mnt, lazy=True)
+            safe_rmdir(mnt)
+    return 0
+
+
+def cmd_passwd(args):
+    """Rotate passphrase on an existing encrypted vault."""
+    if not args:
+        print("Usage: hyperion-vault passwd <cipher_dir>", file=sys.stderr)
+        return 1
+    if not check_prereqs():
+        return 1
+    cipher_dir = Path(args[0])
+    if not (cipher_dir / "gocryptfs.conf").is_file():
+        print(f"{RED}[ERROR]{RST} Not a valid gocryptfs vault: {cipher_dir}", file=sys.stderr)
+        return 1
+    return subprocess.run(["gocryptfs", "-passwd", str(cipher_dir)]).returncode
+
+
+def cmd_is_unlocked(args):
+    if not args:
+        return 1
+    return 0 if is_mounted(args[0]) else 1
+
+
+def cmd_core_init():
+    """Initialize encrypted core config vault (~/.local/share/.sysdata/.core) for stealth mode."""
+    if not check_prereqs():
+        return 1
+    ensure_private_dir(VAULT_STORE)
+    if (CORE_CIPHER / "gocryptfs.conf").is_file():
+        print(f"{BLU}[vault]{RST} Hyperion core vault already initialized.", file=sys.stderr)
+        return 0
+    ensure_private_dir(CORE_CIPHER)
+    print(f"{BLU}[vault]{RST} Set master passphrase for Hyperion encrypted core vault:", file=sys.stderr)
+    res = subprocess.run(["gocryptfs", "-q", "-init", str(CORE_CIPHER)])
+    if res.returncode != 0:
+        shutil.rmtree(CORE_CIPHER, ignore_errors=True)
+        return res.returncode
+    # Mount briefly to seed existing workspaces.conf & hyperion.env inside encrypted core
+    core_mnt = CORE_MOUNT_BASE / "core"
+    ensure_private_dir(core_mnt)
+    if subprocess.run(["gocryptfs", "-q", str(CORE_CIPHER), str(core_mnt)]).returncode == 0:
+        for fname in ("workspaces.conf", "hyperion.env"):
+            src = CONF_DIR / fname
+            if src.is_file():
+                shutil.copy2(src, core_mnt / fname)
+        unmount_path(core_mnt)
+        safe_rmdir(core_mnt)
+    print(f"{GRN}[OK]{RST} Encrypted Hyperion core vault initialized.", file=sys.stderr)
+    return 0
+
+
+def cmd_core_unlock(args):
+    if not (CORE_CIPHER / "gocryptfs.conf").is_file():
+        return 1
+    core_mnt = CORE_MOUNT_BASE / "core"
+    if is_mounted(core_mnt):
+        print(str(core_mnt))
+        return 0
+    if not check_prereqs():
+        return 1
+    ensure_private_dir(core_mnt.parent)
+    ensure_private_dir(core_mnt)
+    res = subprocess.run(["gocryptfs", "-q", str(CORE_CIPHER), str(core_mnt)])
+    if res.returncode != 0:
+        safe_rmdir(core_mnt)
+        return res.returncode
+    print(str(core_mnt))
+    return 0
+
+
+def cmd_core_lock():
+    core_mnt = CORE_MOUNT_BASE / "core"
+    if is_mounted(core_mnt):
+        if not unmount_path(core_mnt, lazy=False):
+            unmount_path(core_mnt, lazy=True)
+    safe_rmdir(core_mnt)
+    return 0
+
+
+def cmd_status():
+    fuse_ok = os.path.exists("/dev/fuse")
+    gc_ok = bool(shutil.which("gocryptfs"))
+    core_init = (CORE_CIPHER / "gocryptfs.conf").is_file()
+    core_open = is_mounted(CORE_MOUNT_BASE / "core")
+    mnt_root = CORE_MOUNT_BASE / "m"
+    unlocked_cnt = sum(1 for p in mnt_root.iterdir() if is_mounted(p)) if mnt_root.is_dir() else 0
+    print(
+        f"gocryptfs={'ok' if gc_ok else 'missing'} "
+        f"fuse={'ok' if fuse_ok else 'missing'} "
+        f"core={'unlocked' if core_open else ('locked' if core_init else 'none')} "
+        f"unlocked_projects={unlocked_cnt}"
+    )
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else "status"
+    rest = args[1:]
+
+    if cmd == "init":
+        return cmd_init(rest)
+    if cmd == "migrate":
+        return cmd_migrate(rest)
+    if cmd == "unlock":
+        return cmd_unlock(rest)
+    if cmd == "lock":
+        return cmd_lock(rest)
+    if cmd == "lock-all":
+        return cmd_lock_all(rest)
+    if cmd == "session-cleanup":
+        return cmd_session_cleanup(rest)
+    if cmd == "passwd":
+        return cmd_passwd(rest)
+    if cmd == "is-unlocked":
+        return cmd_is_unlocked(rest)
+    if cmd == "core-init":
+        return cmd_core_init()
+    if cmd == "core-unlock":
+        return cmd_core_unlock(rest)
+    if cmd == "core-lock":
+        return cmd_core_lock()
+    if cmd == "status":
+        return cmd_status()
+
+    print(f"Unknown vault command: {cmd}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

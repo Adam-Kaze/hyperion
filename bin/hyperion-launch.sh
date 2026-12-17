@@ -36,13 +36,26 @@ TMUX_SOCK="${HYPERION_TMUX_SOCKET:-hyperion}"
 TMUX_BIN=(tmux -L "$TMUX_SOCK")
 
 SESSION="hyperion-$$"
+export HYPERION_SESSION_ID="$SESSION"
 COLS=$(tput cols 2>/dev/null || echo 150)
 LINES=$(tput lines 2>/dev/null || echo 40)
 
-MAIN_PANE=$("${TMUX_BIN[@]}" new-session -d -P -F "#{pane_id}" -s "$SESSION" -x "$COLS" -y "$LINES")
+SHELL_CMD="${SHELL:-/bin/bash}"
+MAIN_PANE=$("${TMUX_BIN[@]}" new-session -d -P -F "#{pane_id}" -s "$SESSION" -x "$COLS" -y "$LINES" -e "HYPERION_SESSION_ID=$SESSION" "$SHELL_CMD")
 
 "${TMUX_BIN[@]}" set-option -g default-terminal "tmux-256color"
 "${TMUX_BIN[@]}" set-option -ga terminal-overrides ",xterm-256color:Tc,ms-terminal:Tc"
+"${TMUX_BIN[@]}" set-option -t "$SESSION" default-command "$SHELL_CMD"
+"${TMUX_BIN[@]}" set-environment -t "$SESSION" HYPERION_SESSION_ID "$SESSION"
+if [ -n "${HYPERION_AUTH_SESSION:-}" ]; then
+    "${TMUX_BIN[@]}" set-environment -t "$SESSION" HYPERION_AUTH_SESSION "$HYPERION_AUTH_SESSION"
+fi
+if [ -n "${HYPERION_STEALTH_BYPASS:-}" ]; then
+    "${TMUX_BIN[@]}" set-environment -t "$SESSION" HYPERION_STEALTH_BYPASS "$HYPERION_STEALTH_BYPASS"
+fi
+if [ -n "${HYPERION_CORE_MOUNT:-}" ]; then
+    "${TMUX_BIN[@]}" set-environment -t "$SESSION" HYPERION_CORE_MOUNT "$HYPERION_CORE_MOUNT"
+fi
 "${TMUX_BIN[@]}" set-option -t "$SESSION" status off
 "${TMUX_BIN[@]}" set-option -t "$SESSION" history-limit 50000
 "${TMUX_BIN[@]}" set-option -t "$SESSION" mouse on
@@ -72,6 +85,6 @@ TOP_PANE=$("${TMUX_BIN[@]}" split-window -t "$MAIN_PANE" -v -b -l 15 -P -F "#{pa
 "${TMUX_BIN[@]}" unbind-key -T root MouseDown3Pane
 "${TMUX_BIN[@]}" bind-key -T root MouseDown3Pane if-shell -t = -F "#{==:#{@is_hud},1}" "" "run-shell -b '$HOME/.local/bin/hyperion-paste.sh'"
 "${TMUX_BIN[@]}" bind-key -n M-z if-shell -F "#{==:#{@is_hud},1}" "select-pane -D ; resize-pane -Z" "resize-pane -Z"
-"${TMUX_BIN[@]}" set-hook -t "$SESSION" pane-exited "run-shell 'if [ \$(tmux -L $TMUX_SOCK list-panes -s -t $SESSION -F \"#{?@is_hud,HUD,SHELL}\" | grep -c \"^SHELL\$\") -eq 0 ]; then tmux -L $TMUX_SOCK kill-session -t $SESSION; fi'"
+"${TMUX_BIN[@]}" set-hook -t "$SESSION" pane-exited "run-shell 'if [ \$(tmux -L $TMUX_SOCK list-panes -s -t $SESSION -F \"#{?@is_hud,HUD,SHELL}\" | grep -c \"^SHELL\$\") -eq 0 ]; then [ -x \"\$HOME/.local/bin/hyperion-vault\" ] && \"\$HOME/.local/bin/hyperion-vault\" session-cleanup $SESSION >/dev/null 2>&1 || true; tmux -L $TMUX_SOCK kill-session -t $SESSION; fi'"
 
 exec "${TMUX_BIN[@]}" attach-session -t "$SESSION"

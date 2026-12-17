@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches VERSION
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          EXPECTED="v$(tr -d '[:space:]' < VERSION)"
+          if [ "$TAG" != "$EXPECTED" ]; then
+            echo "Tag '$TAG' does not match VERSION '$EXPECTED'"
+            exit 1
+          fi
+          echo "Verified release tag $TAG"
+
+      - name: Package release archive & SHA256 checksums
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="hyperion-${TAG#v}/" -o "dist/hyperion-${TAG}.tar.gz" "$TAG"
+          (cd dist && sha256sum "hyperion-${TAG}.tar.gz" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Hyperion ${{ github.ref_name }}"
+          generate_release_notes: true
+          files: |
+            dist/hyperion-${{ github.ref_name }}.tar.gz
+            dist/SHA256SUMS.txt
