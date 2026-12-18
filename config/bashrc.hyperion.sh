@@ -116,6 +116,12 @@ fi
 
 # Pure-Bash 0ms prompt path resolver + Passive Active-HWS Directory Detector
 _hyperion_pwd_hook() {
+    local _cache_key="${PWD}|${HWS_ACTIVE_ROOT:-}|${HWS_ACTIVE_MASK:-}|${HYPERION_WS_ENABLED:-1}"
+    if [ "${_HYPERION_LAST_KEY:-}" = "$_cache_key" ] && [ -n "${HYPERION_DIR:-}" ]; then
+        return
+    fi
+    _HYPERION_LAST_KEY="$_cache_key"
+
     # 1. Active HWS cloak mode while inside workspace root
     if [ "${HYPERION_WS_ENABLED:-1}" = "1" ] && [ -n "${HWS_ACTIVE_ROOT:-}" ]; then
         case "$PWD" in

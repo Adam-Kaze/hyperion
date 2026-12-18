@@ -394,6 +394,14 @@ def main():
     if core_mount:
         env["HYPERION_CORE_MOUNT"] = core_mount
 
+    # Avoid starting on slow Windows NTFS (/mnt/c/...) inherited from PowerShell
+    try:
+        cur_cwd = os.getcwd().lower()
+        if operator_mode and (cur_cwd.startswith("/mnt/c/windows") or cur_cwd.startswith("/mnt/c/users")):
+            os.chdir(str(HOME))
+    except Exception:
+        pass
+
     try:
         rc = subprocess.run([str(launch_bin)], env=env).returncode
     finally:

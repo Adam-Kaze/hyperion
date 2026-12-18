@@ -49,6 +49,7 @@ MAIN_PANE=$("${TMUX_BIN[@]}" new-session -d -P -F "#{pane_id}" -s "$SESSION" -x 
 
 "${TMUX_BIN[@]}" set-option -g default-terminal "tmux-256color"
 "${TMUX_BIN[@]}" set-option -ga terminal-overrides ",xterm-256color:Tc,ms-terminal:Tc"
+"${TMUX_BIN[@]}" set-option -sg escape-time 10
 "${TMUX_BIN[@]}" set-option -t "$SESSION" default-command "$SHELL_CMD"
 "${TMUX_BIN[@]}" set-environment -t "$SESSION" HYPERION_SESSION_ID "$SESSION"
 if [ -n "${HYPERION_AUTH_SESSION:-}" ]; then
