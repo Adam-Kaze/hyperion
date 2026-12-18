@@ -482,6 +482,25 @@ def parse_opacity(raw):
     return round(val, 2)
 
 
+def _find_wsl_wt_profile(current):
+    profiles = current.get("profiles", {})
+    plist = profiles.get("list", []) if isinstance(profiles, dict) else []
+    distro = os.environ.get("WSL_DISTRO_NAME", "").strip().lower()
+    for prof in plist:
+        if isinstance(prof, dict) and distro and str(prof.get("name", "")).strip().lower() == distro:
+            return prof
+    for prof in plist:
+        if not isinstance(prof, dict):
+            continue
+        src = str(prof.get("source", "")).lower()
+        pname = str(prof.get("name", "")).lower()
+        if "powershell" in pname or "command prompt" in pname or pname == "cmd":
+            continue
+        if "wsl" in src or "canonical" in src or "ubuntu" in pname or "wsl" in pname:
+            return prof
+    return None
+
+
 def update_wt_background(settings_path, backup_dir, bg_win_path=None, opacity=None, disable=False):
     raw_text = settings_path.read_text(encoding="utf-8-sig")
     current = json.loads(strip_jsonc(raw_text))
@@ -493,24 +512,115 @@ def update_wt_background(settings_path, backup_dir, bg_win_path=None, opacity=No
 
     profiles = current.setdefault("profiles", {})
     defaults = profiles.setdefault("defaults", {})
+    # Never leave Hyperion background leaking onto Windows PowerShell / CMD via global defaults
+    if isinstance(defaults, dict) and "hyperion" in str(defaults.get("backgroundImage", "")).lower():
+        defaults.pop("backgroundImage", None)
+        defaults.pop("backgroundImageOpacity", None)
+        defaults.pop("backgroundImageAlignment", None)
+        defaults.pop("backgroundImageStretchMode", None)
+    if isinstance(defaults, dict) and defaults.get("colorScheme") == "Hyperion Carbon":
+        defaults.pop("colorScheme", None)
+
+    target = _find_wsl_wt_profile(current)
+    if target is None:
+        target = defaults
 
     if disable:
-        defaults.pop("backgroundImage", None)
+        target.pop("backgroundImage", None)
+        if isinstance(defaults, dict):
+            defaults.pop("backgroundImage", None)
     elif bg_win_path is not None:
-        defaults["backgroundImage"] = bg_win_path
-        defaults.setdefault("backgroundImageAlignment", "center")
-        defaults.setdefault("backgroundImageStretchMode", "uniformToFill")
-        defaults.setdefault("backgroundImageOpacity", 0.28)
+        target["backgroundImage"] = bg_win_path
+        target.setdefault("backgroundImageAlignment", "center")
+        target.setdefault("backgroundImageStretchMode", "uniformToFill")
+        target.setdefault("backgroundImageOpacity", 0.28)
 
     if opacity is not None:
-        defaults["backgroundImageOpacity"] = opacity
+        target["backgroundImageOpacity"] = opacity
 
     tmp_path = settings_path.with_name("settings.json.hyperion.tmp")
     with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
         json.dump(current, f, indent=4)
         f.write("\n")
     os.replace(tmp_path, settings_path)
-    return defaults.get("backgroundImage"), defaults.get("backgroundImageOpacity")
+    return target.get("backgroundImage"), target.get("backgroundImageOpacity")
+
+
+def strip_wt_background(settings_path, backup_dir):
+    """Remove Hyperion wallpaper & theme from PowerShell defaults and default WSL profile for true stealth."""
+    raw_text = settings_path.read_text(encoding="utf-8-sig")
+    current = json.loads(strip_jsonc(raw_text))
+
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(settings_path, backup_dir / "windows-terminal.settings.json")
+    shutil.copy2(settings_path, settings_path.with_name(f"settings.json.hyperion-bak-{ts}"))
+
+    profiles = current.get("profiles", {})
+    targets = []
+    if isinstance(profiles.get("defaults"), dict):
+        targets.append(profiles["defaults"])
+    wsl_prof = _find_wsl_wt_profile(current)
+    if isinstance(wsl_prof, dict):
+        targets.append(wsl_prof)
+
+    changed = False
+    for tgt in targets:
+        for k in ("backgroundImage", "backgroundImageOpacity", "backgroundImageAlignment", "backgroundImageStretchMode"):
+            if k in tgt:
+                tgt.pop(k, None)
+                changed = True
+        if tgt.get("colorScheme") == "Hyperion Carbon":
+            tgt.pop("colorScheme", None)
+            changed = True
+
+    if changed:
+        tmp_path = settings_path.with_name("settings.json.hyperion.tmp")
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(current, f, indent=4)
+            f.write("\n")
+        os.replace(tmp_path, settings_path)
+    return changed
+
+
+def merge_wsl_conf(raw_text, default_user):
+    """Safely upsert [user] default=<default_user> in /etc/wsl.conf without losing other sections."""
+    lines = raw_text.splitlines() if raw_text else []
+    out = []
+    in_user = False
+    found_user_sec = False
+    wrote_default = False
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_user and not wrote_default:
+                out.append(f"default={default_user}")
+                wrote_default = True
+            sec_name = stripped[1:-1].strip().lower()
+            in_user = sec_name == "user"
+            if in_user:
+                found_user_sec = True
+            out.append(line)
+            continue
+        if in_user and re.match(r"^\s*default\s*=", line, re.IGNORECASE):
+            if not wrote_default:
+                out.append(f"default={default_user}")
+                wrote_default = True
+            continue
+        out.append(line)
+
+    if in_user and not wrote_default:
+        out.append(f"default={default_user}")
+        wrote_default = True
+
+    if not found_user_sec:
+        if out and out[-1].strip() != "":
+            out.append("")
+        out.append("[user]")
+        out.append(f"default={default_user}")
+
+    return "\n".join(out) + "\n"
 
 
 def _update_linux_bg_themes(img_path=None, opacity=None, disable=False):
@@ -644,9 +754,9 @@ def cmd_bg(args):
         if wt_settings:
             try:
                 cur_json = json.loads(strip_jsonc(wt_settings.read_text(encoding="utf-8-sig")))
-                dfl = cur_json.get("profiles", {}).get("defaults", {})
-                bg_cur = dfl.get("backgroundImage") or "(disabled)"
-                op_cur = str(dfl.get("backgroundImageOpacity", "0.28"))
+                tgt = _find_wsl_wt_profile(cur_json) or cur_json.get("profiles", {}).get("defaults", {})
+                bg_cur = tgt.get("backgroundImage") or "(disabled)"
+                op_cur = str(tgt.get("backgroundImageOpacity", "0.28"))
             except Exception:
                 pass
         print(f"\n{WHT}HYPERION BACKGROUND{RST}")
@@ -1358,6 +1468,16 @@ def cmd_stealth(args):
                     os.chmod(d, 0o700)
                 except Exception:
                     pass
+        if is_wsl():
+            wp = _get_win_profile_paths()
+            wt_s = _find_wt_settings(wp)
+            if wt_s:
+                ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+                try:
+                    if strip_wt_background(wt_s, CONF_DIR / "backups" / ts):
+                        print(f"{GRN}[OK]{RST} Removed Hyperion wallpaper from Windows Terminal (PowerShell & WSL clean).")
+                except Exception:
+                    pass
         print(f"{GRN}[OK]{RST} Stealth mode enabled & active vaults locked.")
         print(f"  {DIM}New terminals open as a vanilla shell with zero Hyperion trace.{RST}")
         print(f"  {DIM}Enter Hyperion anytime with:{RST} {BLU}hyperion login{RST}")
@@ -1407,83 +1527,128 @@ def _cmd_stealth_isolate():
         return 1
 
     wsl_env = is_wsl()
-    decoy_user = os.environ.get("USER") or getpass.getuser() or "ubuntu"
+    cur_user = os.environ.get("USER") or getpass.getuser() or "ubuntu"
     meta = json.loads(META_FILE.read_text(encoding="utf-8")) if META_FILE.exists() else {}
     repo_dir = Path(meta.get("repo_dir", "")) if meta.get("repo_dir") else Path.cwd()
     if not (repo_dir / "install.sh").is_file():
         print(f"{RED}[ERROR]{RST} Hyperion repository not found at {repo_dir}. Run from your Hyperion repo or re-run ./install.sh.")
         return 1
 
-    print(f"\n{WHT}HYPERION DUAL-USER STEALTH ISOLATION{RST}")
-    print(f"{BDR}{'─' * 66}{RST}")
-    print(f"  {SLV}This wizard sets up OS-level UID isolation so:{RST}")
-    print(f"  {DIM}1.{RST} Normal login ({WHT}{'wsl' if wsl_env else 'default user'}{RST}) opens {WHT}{decoy_user}{RST} — a 100% vanilla Linux shell with zero Hyperion trace.")
-    print(f"  {DIM}2.{RST} A separate operator account ({WHT}chmod 700{RST}) owns Hyperion + encrypted gocryptfs vaults.")
-    print(f"  {DIM}3.{RST} Entering the operator account requires {WHT}username + vault passphrase{RST} via hyperion-gate.")
-    print(f"  {DIM}4.{RST} On logout, all encrypted vaults auto-unmount (zero plaintext left on disk).")
-    print(f"{BDR}{'─' * 66}{RST}\n")
+    # Detect existing non-root /home users to offer smart defaults
+    other_users = []
+    if os.path.isdir("/home"):
+        for entry in sorted(os.listdir("/home")):
+            if entry != cur_user and re.fullmatch(r"[a-z_][a-z0-9_-]{1,24}", entry):
+                if subprocess.run(["id", entry], capture_output=True).returncode == 0:
+                    other_users.append(entry)
+    default_decoy = other_users[0] if other_users else ("student" if cur_user != "student" else "ubuntu")
 
-    op_user = input(f"  {BLU}›{RST} New hidden operator Linux username (e.g. kaze): ").strip()
+    print(f"\n{WHT}HYPERION DUAL-USER STEALTH ISOLATION{RST}")
+    print(f"{BDR}{'─' * 68}{RST}")
+    print(f"  {SLV}This wizard enforces OS-level UID & visual isolation:{RST}")
+    print(f"  {DIM}1.{RST} Plain {WHT}{'wsl' if wsl_env else 'login'}{RST} opens the vanilla decoy user — ZERO Hyperion TUI & ZERO wallpaper.")
+    print(f"  {DIM}2.{RST} Operator home is locked with {WHT}chmod 700{RST} + encrypted {WHT}gocryptfs{RST} core vault.")
+    print(f"  {DIM}3.{RST} Enter Hyperion ONLY via {WHT}{'wsl -u <operator> <keyword>' if wsl_env else 'su - <operator> -c <keyword>'}{RST} (1x passphrase).")
+    print(f"  {DIM}4.{RST} Typing {WHT}exit{RST} locks all vaults and returns directly to {WHT}{'PowerShell' if wsl_env else 'parent shell'}{RST}.")
+    print(f"{BDR}{'─' * 68}{RST}\n")
+
+    raw_decoy = input(f"  {BLU}›{RST} Default/decoy Linux user for plain '{'wsl' if wsl_env else 'login'}' [{default_decoy}]: ").strip()
+    decoy_user = raw_decoy or default_decoy
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{1,24}", decoy_user):
+        print(f"  {RED}[ERROR]{RST} Invalid decoy username '{decoy_user}'.")
+        return 1
+
+    default_op = cur_user if cur_user != decoy_user else "kaze"
+    raw_op = input(f"  {BLU}›{RST} Hidden Hyperion operator user [{default_op}]: ").strip()
+    op_user = raw_op or default_op
     if not re.fullmatch(r"[a-z_][a-z0-9_-]{1,24}", op_user):
-        print(f"  {RED}[ERROR]{RST} Invalid Linux username '{op_user}' (lowercase letters, digits, -, _).")
+        print(f"  {RED}[ERROR]{RST} Invalid operator username '{op_user}'.")
         return 1
     if op_user == decoy_user:
-        print(f"  {RED}[ERROR]{RST} Operator user must be different from default decoy user '{decoy_user}'.")
+        print(f"  {RED}[ERROR]{RST} Operator user and decoy user must be different.")
         return 1
 
-    # Preview exact system commands before executing (explicit user approval required)
-    print(f"\n  {WHT}Planned System Actions:{RST}")
-    print(f"    {DIM}•{RST} sudo useradd -m -s /bin/bash {op_user}  (if not existing) & sudo passwd {op_user}")
-    print(f"    {DIM}•{RST} sudo chmod 700 /home/{op_user}  (blocks '{decoy_user}' from listing/reading operator home)")
-    print(f"    {DIM}•{RST} Install Hyperion into /home/{op_user} with encrypted core vault & mandatory auth gate")
-    if wsl_env:
-        print(f"    {DIM}•{RST} Ensure /etc/wsl.conf keeps [user] default={decoy_user}")
-    print(f"    {DIM}•{RST} Optional: remove Hyperion hooks from decoy user '{decoy_user}' (zero visible trace)\n")
+    raw_kw = input(f"  {BLU}›{RST} Secret trigger keyword (e.g. corax -> '{'wsl -u ' + op_user + ' corax' if wsl_env else 'su - ' + op_user + ' -c corax'}') [corax]: ").strip()
+    keyword = raw_kw or "corax"
+    if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_-]{1,24}", keyword) or keyword in (
+        "ls", "cd", "cat", "rm", "mv", "cp", "sh", "bash", "sudo", "su", "ssh", "git", "python", "python3", "tmux", "wsl", "hyperion"
+    ):
+        print(f"  {RED}[ERROR]{RST} Invalid or reserved trigger keyword '{keyword}'.")
+        return 1
 
-    confirm = input(f"  {AMB}›{RST} Proceed with dual-user isolation setup? [y/N]: ").strip().lower()
+    # Preview exact system actions before executing (explicit user approval required)
+    print(f"\n  {WHT}Planned System Actions:{RST}")
+    print(f"    {DIM}•{RST} Ensure Linux users '{decoy_user}' (decoy) and '{op_user}' (operator) exist")
+    print(f"    {DIM}•{RST} Lock /home/{op_user} to chmod 700 (blocks '{decoy_user}' from seeing/reading files)")
+    if wsl_env:
+        print(f"    {DIM}•{RST} Set /etc/wsl.conf -> [user] default={decoy_user} (backup saved at /etc/wsl.conf.hyperion-bak)")
+        print(f"    {DIM}•{RST} Strip Hyperion wallpaper & theme from Windows Terminal defaults & WSL profile (PowerShell clean)")
+    print(f"    {DIM}•{RST} Enable stealth mode + encrypted gocryptfs core vault for '{op_user}'")
+    print(f"    {DIM}•{RST} Create private trigger /usr/local/bin/{keyword} (chown {op_user}:{op_user}, chmod 700)")
+    print(f"    {DIM}•{RST} Remove any Hyperion hooks/binaries from decoy user '{decoy_user}'\n")
+
+    confirm = input(f"  {AMB}›{RST} Proceed with dual-user stealth isolation? [y/N]: ").strip().lower()
     if confirm not in ("y", "yes"):
         print(f"  {DIM}Cancelled. No system changes were made.{RST}\n")
         return 0
 
-    # 1. Create operator user if missing
-    exists = subprocess.run(["id", op_user], capture_output=True).returncode == 0
-    if not exists:
-        if subprocess.run(["sudo", "useradd", "-m", "-s", "/bin/bash", op_user]).returncode != 0:
-            print(f"  {RED}[ERROR]{RST} Failed to create user {op_user}.")
-            return 1
-        print(f"  {BLU}▸{RST} Set Linux account password for {WHT}{op_user}{RST}:")
-        subprocess.run(["sudo", "passwd", op_user], check=False)
+    # 1. Ensure both decoy and operator Linux users exist
+    for uname, role in ((decoy_user, "decoy"), (op_user, "operator")):
+        if subprocess.run(["id", uname], capture_output=True).returncode != 0:
+            if subprocess.run(["sudo", "useradd", "-m", "-s", "/bin/bash", uname]).returncode != 0:
+                print(f"  {RED}[ERROR]{RST} Failed to create {role} user '{uname}'.")
+                return 1
+            print(f"  {BLU}▸{RST} Set Linux password for {WHT}{uname}{RST} ({role}):")
+            subprocess.run(["sudo", "passwd", uname], check=False)
 
-    # 2. Enforce strict 0700 home permissions
+    # 2. Enforce strict 0700 home permissions on operator + fuse group
     subprocess.run(["sudo", "chmod", "700", f"/home/{op_user}"], check=True)
-    # Add operator to fuse group if it exists
     if subprocess.run(["getent", "group", "fuse"], capture_output=True).returncode == 0:
         subprocess.run(["sudo", "usermod", "-aG", "fuse", op_user], check=False)
 
-    # 3. Install Hyperion cleanly inside operator's home
-    print(f"  {BLU}▸{RST} Provisioning Hyperion inside /home/{op_user}...")
-    install_cmd = [
-        "sudo", "-u", op_user, "-H", "bash", str(repo_dir / "install.sh"),
-        "--quick", "--no-terminal", "--no-font", "--no-launch", "--user", op_user,
-    ]
-    if subprocess.run(install_cmd).returncode != 0:
-        print(f"  {RED}[ERROR]{RST} Failed to install Hyperion for {op_user}.")
-        return 1
+    # 3. On WSL: set /etc/wsl.conf [user] default=<decoy_user> safely + clean WT wallpaper
+    if wsl_env:
+        wsl_conf_path = Path("/etc/wsl.conf")
+        old_conf = wsl_conf_path.read_text(encoding="utf-8", errors="ignore") if wsl_conf_path.is_file() else ""
+        new_conf = merge_wsl_conf(old_conf, decoy_user)
+        if wsl_conf_path.is_file():
+            subprocess.run(["sudo", "cp", str(wsl_conf_path), "/etc/wsl.conf.hyperion-bak"], check=False)
+        subprocess.run(["sudo", "tee", str(wsl_conf_path)], input=new_conf, text=True, stdout=subprocess.DEVNULL, check=True)
+        print(f"  {GRN}✓{RST} Updated /etc/wsl.conf -> [user] default={WHT}{decoy_user}{RST}")
 
-    # 4. Initialize encrypted core vault as operator & wire strict auth gate
-    print(f"\n  {BLU}▸{RST} Initializing encrypted core vault for {WHT}{op_user}{RST}:")
-    subprocess.run(["sudo", "-u", op_user, "-H", f"/home/{op_user}/.local/bin/hyperion", "stealth", "encrypt"], check=False)
+        wp = _get_win_profile_paths()
+        wt_s = _find_wt_settings(wp)
+        if wt_s:
+            ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            try:
+                strip_wt_background(wt_s, CONF_DIR / "backups" / ts)
+                print(f"  {GRN}✓{RST} Cleaned Hyperion wallpaper from Windows Terminal (PowerShell & '{decoy_user}' clean)")
+            except Exception as exc:
+                print(f"  {AMB}!{RST} Could not update Windows Terminal settings.json: {exc}")
 
-    gate_snippet = (
-        f"\n# >>> hyperion stealth gate >>>\n"
-        f'if [[ $- == *i* ]] && [ -z "${{TMUX:-}}" ] && [ -z "${{HYPERION_AUTH_SESSION:-}}" ] && [ -x "$HOME/.local/bin/hyperion-gate" ]; then\n'
-        f'    "$HOME/.local/bin/hyperion-gate" --strict\n'
-        f'    exit $?\n'
-        f"fi\n"
-        f"# <<< hyperion stealth gate <<<\n"
-    )
-    patch_py = (
-        "import sys; from pathlib import Path; p=Path(sys.argv[1]); g=sys.argv[2]; "
+    # 4. Ensure Hyperion is installed for operator (skip reinstall if already up-to-date on cur_user)
+    if op_user != cur_user or not (Path(f"/home/{op_user}/.local/bin/hyperion-gate").is_file()):
+        print(f"  {BLU}▸{RST} Provisioning Hyperion inside /home/{op_user}...")
+        install_cmd = [
+            "sudo", "-u", op_user, "-H", "bash", str(repo_dir / "install.sh"),
+            "--quick", "--no-terminal", "--no-font", "--no-launch", "--user", op_user,
+        ]
+        if subprocess.run(install_cmd).returncode != 0:
+            print(f"  {RED}[ERROR]{RST} Failed to install Hyperion for {op_user}.")
+            return 1
+
+    # 5. Initialize encrypted gocryptfs core vault & enable stealth mode for operator
+    op_core = Path(f"/home/{op_user}/.local/share/.sysdata/.core/gocryptfs.conf")
+    has_op_core = subprocess.run(["sudo", "test", "-f", str(op_core)]).returncode == 0
+    if not has_op_core:
+        print(f"\n  {BLU}▸{RST} Set master vault passphrase for {WHT}{op_user}{RST}:")
+        subprocess.run(["sudo", "-u", op_user, "-H", f"/home/{op_user}/.local/bin/hyperion", "stealth", "encrypt"], check=False)
+    else:
+        subprocess.run(["sudo", "-u", op_user, "-H", f"/home/{op_user}/.local/bin/hyperion", "stealth", "on"], check=False)
+
+    # Remove any old strict login gate from operator's .bashrc so plain `wsl -u <op>` stays a silent vanilla shell
+    strip_gate_py = (
+        "import sys; from pathlib import Path; p=Path(sys.argv[1]); "
         "t=p.read_text(encoding='utf-8',errors='ignore') if p.exists() else ''; "
         "s='# >>> hyperion stealth gate >>>'; e='# <<< hyperion stealth gate <<<'; "
         "lines=t.splitlines(); out=[]; i=0\n"
@@ -1493,26 +1658,38 @@ def _cmd_stealth_isolate():
         "    while i<len(lines) and lines[i].strip()!=e: i+=1\n"
         "    i+=1; continue\n"
         "  out.append(lines[i]); i+=1\n"
-        "p.write_text(g.lstrip('\\n') + '\\n' + '\\n'.join(out) + '\\n', encoding='utf-8')\n"
+        "p.write_text(('\\n'.join(out) + '\\n') if out else '', encoding='utf-8')\n"
     )
-    subprocess.run(["sudo", "-u", op_user, "python3", "-c", patch_py, f"/home/{op_user}/.bashrc", gate_snippet], check=True)
+    subprocess.run(["sudo", "-u", op_user, "python3", "-c", strip_gate_py, f"/home/{op_user}/.bashrc"], check=False)
+
+    # 6. Install private secret trigger command `/usr/local/bin/<keyword>` (owned by op_user, chmod 700!)
+    trigger_path = f"/usr/local/bin/{keyword}"
+    trigger_body = (
+        "#!/usr/bin/env bash\n"
+        'export PATH="$HOME/.local/bin:$PATH"\n'
+        'exec "$HOME/.local/bin/hyperion-gate" --operator --strict\n'
+    )
+    subprocess.run(["sudo", "tee", trigger_path], input=trigger_body, text=True, stdout=subprocess.DEVNULL, check=True)
+    subprocess.run(["sudo", "chown", f"{op_user}:{op_user}", trigger_path], check=True)
+    subprocess.run(["sudo", "chmod", "700", trigger_path], check=True)
     subprocess.run(["sudo", "chmod", "700", f"/home/{op_user}"], check=True)
+    print(f"  {GRN}✓{RST} Created private trigger {WHT}{trigger_path}{RST} (chmod 700 · {op_user} only)")
 
-    # 5. Optional: remove Hyperion traces from decoy user
-    clean_decoy = input(f"\n  {BLU}›{RST} Remove Hyperion hooks & binaries from default decoy user '{decoy_user}'? [Y/n]: ").strip().lower()
-    if clean_decoy in ("", "y", "yes"):
-        uninst = repo_dir / "uninstall.sh"
-        if uninst.is_file():
-            subprocess.run(["bash", str(uninst), "-y"], check=False)
+    # 7. Clean any Hyperion traces from decoy user
+    uninst = repo_dir / "uninstall.sh"
+    if uninst.is_file():
+        subprocess.run(["sudo", "-u", decoy_user, "-H", "bash", str(uninst), "-y"], check=False)
+        print(f"  {GRN}✓{RST} Cleaned Hyperion hooks & binaries from decoy user '{decoy_user}'")
 
-    print(f"\n{BDR}┌─{RST} {GRN}DUAL-USER STEALTH READY{RST} {BDR}{'─' * 40}┐{RST}")
-    print(f"{BDR}│{RST}  Decoy shell      {WHT}{decoy_user}{RST} {DIM}(normal {'wsl' if wsl_env else 'login'} -> vanilla Linux, zero Hyperion trace){RST}")
+    print(f"\n{BDR}┌─{RST} {GRN}DUAL-USER STEALTH READY{RST} {BDR}{'─' * 42}┐{RST}")
+    print(f"{BDR}│{RST}  Plain {'wsl' if wsl_env else 'login':<8}  {WHT}{decoy_user}{RST} {DIM}(vanilla Linux, zero Hyperion TUI & zero wallpaper){RST}")
     if wsl_env:
-        print(f"{BDR}│{RST}  Enter Hyperion   {BLU}wsl -u {op_user}{RST} {DIM}(prompts username + vault passphrase){RST}")
-    print(f"{BDR}│{RST}  Linux / TTY      {BLU}su - {op_user}{RST} {DIM}(works on Ubuntu, Arch, Fedora, Debian, Alpine){RST}")
-    print(f"{BDR}│{RST}  Hardening tip    {AMB}Verify '{op_user}' login works, then grant sudo to '{op_user}'{RST}")
-    print(f"{BDR}│{RST}                   {DIM}and optionally remove '{decoy_user}' from sudo/wheel group.{RST}")
-    print(f"{BDR}└{'─' * 66}┘{RST}\n")
+        print(f"{BDR}│{RST}  Enter Hyperion  {BLU}wsl -u {op_user} {keyword}{RST} {DIM}(1x passphrase -> Hyperion -> exit to PowerShell){RST}")
+        print(f"{BDR}│{RST}  Apply now       {AMB}Run 'wsl --shutdown' once in PowerShell so default={decoy_user} activates!{RST}")
+    else:
+        print(f"{BDR}│{RST}  Enter Hyperion  {BLU}su - {op_user} -c {keyword}{RST} {DIM}(1x passphrase -> Hyperion -> exit cleanly){RST}")
+    print(f"{BDR}│{RST}  Hardening tip   {DIM}Verify access first, then optionally remove '{decoy_user}' from sudo/wheel.{RST}")
+    print(f"{BDR}└{'─' * 68}┘{RST}\n")
     return 0
 
 

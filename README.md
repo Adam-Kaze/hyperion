@@ -177,9 +177,9 @@ Hyperion provides two layers of cryptographic protection that work identically a
    - Unlock once per session when entering the project; move freely in and out during that session; automatically unmounts and removes the temporary mountpoint when the terminal closes.
 2. **Hidden Operator & Decoy Shell (`hyperion stealth`):**
    - **Single-User Stealth (`hyperion stealth on` / `hyperion stealth encrypt`):** New terminals open as a 100% vanilla Linux shell with zero Hyperion TUI or trace; run `hyperion login` to authenticate via passphrase into your encrypted session.
-   - **Enterprise Dual-User OS Isolation (`hyperion stealth isolate`):** Provisions a dedicated `chmod 700` hidden operator Linux account with an encrypted core vault and mandatory cryptographic auth gate (`bin/hyperion-gate`), leaving the default Windows WSL / Linux user completely vanilla and unable to list, access, or detect encrypted operator projects:
-     - **WSL:** Normal `wsl` opens the vanilla decoy user; enter Hyperion via `wsl -u <operator>` (triggers cryptographic username + passphrase gate).
-     - **Any Linux Distro:** Standard login opens the decoy user; enter Hyperion via `su - <operator>` or TTY login (PAM password + cryptographic vault passphrase).
+   - **Enterprise Dual-User OS Isolation (`hyperion stealth isolate`):** Provisions a dedicated `chmod 700` hidden operator Linux account with an encrypted core vault, configures `/etc/wsl.conf` (`[user] default=<decoy>`), cleans Hyperion wallpaper/theme out of Windows Terminal defaults (so PowerShell & the decoy user stay 100% vanilla), and installs a private `chmod 700` trigger keyword (`/usr/local/bin/<keyword>`):
+     - **WSL (PowerShell):** Plain `wsl` opens the vanilla decoy user (e.g. `student`); enter Hyperion via `wsl -u <operator> <keyword>` (e.g. `wsl -u kaze corax`) → prompts 1x passphrase → exits directly back to PowerShell & re-locks everything on `exit`.
+     - **Any Linux Distro:** Standard login opens the decoy user; enter Hyperion via `su - <operator> -c <keyword>` (1x passphrase, auto-locks on `exit`).
 
 ---
 

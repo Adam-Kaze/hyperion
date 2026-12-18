@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hyperion Cryptographic Auth Gate for Stealth & Isolated Operator Logins."""
+"""Hyperion Cryptographic Auth Gate for Stealth & Secret-Keyword Logins."""
 
 import getpass
 import hmac
@@ -42,8 +42,15 @@ def read_expected_users():
 
 def main():
     enforce_exit = "--strict" in sys.argv
+    operator_mode = "--operator" in sys.argv
     vault_bin = LOCAL_BIN / "hyperion-vault"
     launch_bin = LOCAL_BIN / "hyperion-launch.sh"
+
+    # Ensure ~/.local/bin is on PATH even under non-login `wsl -u <user> <keyword>`
+    cur_path = os.environ.get("PATH", "")
+    local_bin_str = str(LOCAL_BIN)
+    if local_bin_str not in cur_path.split(":"):
+        os.environ["PATH"] = f"{local_bin_str}:{cur_path}" if cur_path else local_bin_str
 
     if not launch_bin.is_file():
         print(f"{RED}[ERROR]{RST} Hyperion launcher not found at {launch_bin}.", file=sys.stderr)
@@ -51,32 +58,37 @@ def main():
 
     has_core_vault = (CORE_CIPHER / "gocryptfs.conf").is_file()
     allowed_users = read_expected_users()
+    os_user = os.environ.get("USER") or getpass.getuser() or "operator"
 
     print()
     print(f"{BDR}┌─{RST} {WHT}AUTH GATE{RST} {BDR}{'─' * 42}┐{RST}")
-    print(f"{BDR}│{RST}  {DIM}Encrypted Session Verification Required          {RST}{BDR}│{RST}")
+    if operator_mode:
+        lbl = f"Operator '{os_user}' — Enter session passphrase"
+        print(f"{BDR}│{RST}  {DIM}{lbl:<49}{RST}{BDR}│{RST}")
+    else:
+        print(f"{BDR}│{RST}  {DIM}Encrypted Session Verification Required          {RST}{BDR}│{RST}")
     print(f"{BDR}└{'─' * 53}┘{RST}")
 
     core_mount = ""
     authenticated = False
 
     for attempt in range(1, 4):
-        try:
-            entered_user = input(f"  {BLU}›{RST} Username: ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            print(f"\n  {AMB}Authentication aborted.{RST}\n")
-            return 1
-
-        user_ok = any(hmac.compare_digest(entered_user, u) for u in allowed_users)
-        if not user_ok:
-            # Always prompt dummy password so username validity is not leaked by timing/flow
+        if not operator_mode:
             try:
-                getpass.getpass(f"  {BLU}›{RST} Passphrase: ")
+                entered_user = input(f"  {BLU}›{RST} Username: ").strip().lower()
             except (EOFError, KeyboardInterrupt):
                 print(f"\n  {AMB}Authentication aborted.{RST}\n")
                 return 1
-            print(f"  {RED}✗{RST} Access denied ({attempt}/3).")
-            continue
+
+            user_ok = any(hmac.compare_digest(entered_user, u) for u in allowed_users)
+            if not user_ok:
+                try:
+                    getpass.getpass(f"  {BLU}›{RST} Passphrase: ")
+                except (EOFError, KeyboardInterrupt):
+                    print(f"\n  {AMB}Authentication aborted.{RST}\n")
+                    return 1
+                print(f"  {RED}✗{RST} Access denied ({attempt}/3).")
+                continue
 
         if has_core_vault and vault_bin.is_file():
             res = subprocess.run(
@@ -90,8 +102,6 @@ def main():
                 break
             print(f"  {RED}✗{RST} Invalid passphrase ({attempt}/3).")
         else:
-            # Fallback if core gocryptfs vault hasn't been initialized yet:
-            # verify via OS PAM (`su`) or warn user to run `hyperion stealth encrypt`
             print(
                 f"  {AMB}!{RST} {DIM}Core vault not encrypted yet. Run 'hyperion stealth encrypt' to enforce cryptographic unlock.{RST}"
             )

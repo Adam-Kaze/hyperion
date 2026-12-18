@@ -41,7 +41,11 @@ COLS=$(tput cols 2>/dev/null || echo 150)
 LINES=$(tput lines 2>/dev/null || echo 40)
 
 SHELL_CMD="${SHELL:-/bin/bash}"
-MAIN_PANE=$("${TMUX_BIN[@]}" new-session -d -P -F "#{pane_id}" -s "$SESSION" -x "$COLS" -y "$LINES" -e "HYPERION_SESSION_ID=$SESSION" "$SHELL_CMD")
+NEW_SESS_ENV=(-e "HYPERION_SESSION_ID=$SESSION" -e "PATH=$HOME/.local/bin:$PATH")
+[ -n "${HYPERION_AUTH_SESSION:-}" ] && NEW_SESS_ENV+=(-e "HYPERION_AUTH_SESSION=$HYPERION_AUTH_SESSION")
+[ -n "${HYPERION_STEALTH_BYPASS:-}" ] && NEW_SESS_ENV+=(-e "HYPERION_STEALTH_BYPASS=$HYPERION_STEALTH_BYPASS")
+[ -n "${HYPERION_CORE_MOUNT:-}" ] && NEW_SESS_ENV+=(-e "HYPERION_CORE_MOUNT=$HYPERION_CORE_MOUNT")
+MAIN_PANE=$("${TMUX_BIN[@]}" new-session -d -P -F "#{pane_id}" -s "$SESSION" -x "$COLS" -y "$LINES" "${NEW_SESS_ENV[@]}" "$SHELL_CMD")
 
 "${TMUX_BIN[@]}" set-option -g default-terminal "tmux-256color"
 "${TMUX_BIN[@]}" set-option -ga terminal-overrides ",xterm-256color:Tc,ms-terminal:Tc"
@@ -63,7 +67,7 @@ fi
 "${TMUX_BIN[@]}" set-option -t "$SESSION" pane-border-style "fg=#21262D"
 "${TMUX_BIN[@]}" set-option -t "$SESSION" pane-active-border-style "fg=#30363D"
 
-HUD_CMD='bash -c '\''set -a; [ -f "$HOME/.config/hyperion/hyperion.env" ] && source "$HOME/.config/hyperion/hyperion.env"; set +a; exec python3 "$HOME/.local/bin/hyperion-top.py"'\'''
+HUD_CMD='bash -c '\''set -a; [ -f "$HOME/.config/hyperion/hyperion.env" ] && source "$HOME/.config/hyperion/hyperion.env"; [ -n "${HYPERION_CORE_MOUNT:-}" ] && [ -f "$HYPERION_CORE_MOUNT/hyperion.env" ] && source "$HYPERION_CORE_MOUNT/hyperion.env"; set +a; exec python3 "$HOME/.local/bin/hyperion-top.py"'\'''
 TOP_PANE=$("${TMUX_BIN[@]}" split-window -t "$MAIN_PANE" -v -b -l 15 -P -F "#{pane_id}" "$HUD_CMD")
 "${TMUX_BIN[@]}" set-option -p -t "$TOP_PANE" @is_hud 1
 

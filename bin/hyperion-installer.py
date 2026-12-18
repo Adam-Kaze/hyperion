@@ -861,20 +861,52 @@ def configure_windows_terminal(ui, repo_dir, win_paths, backup_dir, update_cb):
         if key in tpl and key not in current:
             current[key] = tpl[key]
 
-    # Merge profiles.defaults cleanly
+    # Scope Hyperion theme & wallpaper strictly to the WSL profile (never pollute PowerShell/CMD defaults)
     profiles = current.setdefault("profiles", {})
     defaults = profiles.setdefault("defaults", {})
-    tpl_defaults = dict(tpl["profiles"]["defaults"])
-    tpl_defaults["backgroundImage"] = wall_win
-    for k, v in tpl_defaults.items():
-        if k == "font" and isinstance(v, dict):
-            font_cfg = defaults.setdefault("font", {})
-            if isinstance(font_cfg, dict):
-                font_cfg.update(v)
+    # Clean any previously leaked Hyperion background from global defaults
+    if isinstance(defaults, dict) and "hyperion" in str(defaults.get("backgroundImage", "")).lower():
+        defaults.pop("backgroundImage", None)
+        defaults.pop("backgroundImageOpacity", None)
+        defaults.pop("backgroundImageAlignment", None)
+        defaults.pop("backgroundImageStretchMode", None)
+    if isinstance(defaults, dict) and defaults.get("colorScheme") == "Hyperion Carbon":
+        defaults.pop("colorScheme", None)
+
+    plist = profiles.setdefault("list", [])
+    distro_name = os.environ.get("WSL_DISTRO_NAME", "").strip().lower()
+    target_profile = None
+    for prof in plist:
+        if isinstance(prof, dict) and distro_name and str(prof.get("name", "")).strip().lower() == distro_name:
+            target_profile = prof
+            break
+    if target_profile is None:
+        for prof in plist:
+            if not isinstance(prof, dict):
+                continue
+            src = str(prof.get("source", "")).lower()
+            pname = str(prof.get("name", "")).lower()
+            if "powershell" in pname or "command prompt" in pname or "cmd" == pname:
+                continue
+            if "wsl" in src or "canonical" in src or "ubuntu" in pname or "wsl" in pname:
+                target_profile = prof
+                break
+
+    tpl_visual = dict(tpl["profiles"]["defaults"])
+    tpl_visual["backgroundImage"] = wall_win
+    if target_profile is not None:
+        for k, v in tpl_visual.items():
+            if k == "font" and isinstance(v, dict):
+                font_cfg = target_profile.setdefault("font", {})
+                if isinstance(font_cfg, dict):
+                    font_cfg.update(v)
+                else:
+                    target_profile["font"] = dict(v)
             else:
-                defaults["font"] = dict(v)
-        else:
-            defaults[k] = v
+                target_profile[k] = v
+        wt_target_note = f"WSL profile '{target_profile.get('name', 'WSL')}' only (PowerShell untouched)"
+    else:
+        wt_target_note = "scheme registered (no WSL profile matched; PowerShell untouched)"
 
     # Merge keybindings without duplicating existing keys/ids
     kb_key = "keybindings" if "keybindings" in current else ("actions" if "actions" in current else "keybindings")
@@ -902,7 +934,7 @@ def configure_windows_terminal(ui, repo_dir, win_paths, backup_dir, update_cb):
             f.write("\n")
         os.replace(tmp_path, wt_settings)
 
-    return "Hyperion Carbon + wallpaper merged (backup saved)"
+    return f"Hyperion Carbon + wallpaper -> {wt_target_note}"
 
 
 def export_linux_terminal_themes(ui, conf_dir, repo_dir, update_cb):
