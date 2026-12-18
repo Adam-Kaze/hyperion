@@ -50,6 +50,30 @@ flowchart LR
 
 ---
 
+## System Requirements
+
+> Resource figures below reflect **Hyperion itself** (zero external Python dependencies). Local AI models (Ollama), Docker containers, and encrypted user vaults require additional host RAM/storage depending on your workload.
+
+| Component | Minimum | Recommended |
+| :--- | :--- | :--- |
+| **OS / Platform** | Linux (Ubuntu 20.04+, Debian 11+, Arch, Fedora, openSUSE, Alpine) or Windows 10/11 with **WSL 1 / WSL 2** | **Windows 11 + WSL 3 (Ubuntu 24.04 LTS)** or modern native Linux (kernel 6.x) |
+| **Shell** | `bash` 4.0+ | `bash` 5.2+ |
+| **Python** | `python3` 3.8+ *(stdlib only)* | `python3` 3.12 *(CI-tested on 3.10–3.12)* |
+| **Multiplexer** | `tmux` 3.2+ | `tmux` 3.4+ |
+| **Prompt** | Optional *(falls back cleanly)* | `starship` *(auto-installed by `install.sh`)* |
+| **Terminal** | 256-color terminal, `80 × 24` chars *(4-column HUD activates at `≥ 74` cols)* | 24-bit TrueColor (**Windows Terminal**, Kitty, Alacritty, WezTerm, or Ghostty), `120 × 35`+ chars |
+| **Font** | Any monospace font | **JetBrainsMonoNL Nerd Font Mono** *(auto-installed by `install.sh`)* |
+| **CPU** | 1 vCPU *(set `HYPERION_BOOT_ENABLED=0` on ultra-low-spec hosts)* | 2+ vCPUs *(smooth 60 FPS boot sequence)* |
+| **RAM** | 128 MB free | 512 MB+ free |
+| **Storage** | ~50 MB | ~200 MB *(includes Nerd Font, Starship, wallpaper & config backups)* |
+| **Encrypted Vaults** | Not required for plain workspaces | `gocryptfs` + `fuse3` (`/dev/fuse` on WSL 3/2 or native Linux; containers need `--device /dev/fuse`) |
+| **Clipboard & Utilities** | `curl`, `iconv` *(for UTF-16 WSL clipboard)* | `clip.exe` / `win32yank.exe` (WSL) or `wl-clipboard` / `xclip` (Linux), `lsd`, `bat`, `tree`, `git` |
+| **Network** | Optional *(works fully offline with `HYPERION_NET_PROBE=0`)* | Internet access during initial install (fonts/Starship) & `hyperion update` |
+
+*Optional third-party integrations detected automatically by Hyperion (not installed automatically): **Ollama** (local or remote via `OLLAMA_HOST`), **Docker Engine**, or **WSL 3 native containers** (`wslc.exe` / `container.exe`).*
+
+---
+
 ## Install
 
 ```bash
