@@ -91,4 +91,8 @@ TOP_PANE=$("${TMUX_BIN[@]}" split-window -t "$MAIN_PANE" -v -b -l 15 -P -F "#{pa
 "${TMUX_BIN[@]}" bind-key -n M-z if-shell -F "#{==:#{@is_hud},1}" "select-pane -D ; resize-pane -Z" "resize-pane -Z"
 "${TMUX_BIN[@]}" set-hook -t "$SESSION" pane-exited "run-shell 'if [ \$(tmux -L $TMUX_SOCK list-panes -s -t $SESSION -F \"#{?@is_hud,HUD,SHELL}\" | grep -c \"^SHELL\$\") -eq 0 ]; then [ -x \"\$HOME/.local/bin/hyperion-vault\" ] && \"\$HOME/.local/bin/hyperion-vault\" session-cleanup $SESSION >/dev/null 2>&1 || true; tmux -L $TMUX_SOCK kill-session -t $SESSION; fi'"
 
-exec "${TMUX_BIN[@]}" attach-session -t "$SESSION"
+"${TMUX_BIN[@]}" attach-session -t "$SESSION"
+RC=$?
+# Wipe boot splash residue, [exited] notice & scrollback so parent shell returns spotless
+printf '\033[?1049l\033[3J\033[2J\033[H\033[0m\033[?25h\033]0;\007'
+exit "$RC"

@@ -375,6 +375,10 @@ def main():
             subprocess.run([str(vault_bin), "lock-all", "--lazy", "--quiet"], check=False)
             if has_core_vault:
                 subprocess.run([str(vault_bin), "core-lock"], check=False)
+        # Zero-trace exit: clear screen, scrollback buffer, ghost boot frame & reset cursor/title
+        if sys.stdout.isatty():
+            sys.stdout.write("\033[?1049l\033[3J\033[2J\033[H\033[0m\033[?25h\033]0;\007")
+            sys.stdout.flush()
 
     def handle_term(*_):
         cleanup()
