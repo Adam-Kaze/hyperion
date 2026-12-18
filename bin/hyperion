@@ -52,6 +52,7 @@ def read_installed_version():
 
 VERSION = read_installed_version()
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 BDR = "\033[38;2;48;54;61m" if USE_COLOR else ""
 DIM = "\033[38;2;110;118;129m" if USE_COLOR else ""
@@ -501,6 +502,23 @@ def _find_wsl_wt_profile(current):
     return None
 
 
+def _vlen(s):
+    return len(ANSI_RE.sub("", s))
+
+
+def render_box(title, rows, title_color=GRN, min_inner=64):
+    """Render a pixel-aligned box where top, body, and bottom borders always match exactly."""
+    max_row = max((_vlen(r) for r in rows), default=0)
+    inner = max(min_inner, len(title) + 6, max_row + 4)
+    top_fill = inner - len(title) - 3
+    lines = [f"{BDR}┌─{RST} {title_color}{title}{RST} {BDR}{'─' * top_fill}┐{RST}"]
+    for r in rows:
+        pad = inner - 2 - _vlen(r)
+        lines.append(f"{BDR}│{RST}  {r}{' ' * max(0, pad)}{BDR}│{RST}")
+    lines.append(f"{BDR}└{'─' * inner}┘{RST}")
+    return "\n".join(lines)
+
+
 def update_wt_background(settings_path, backup_dir, bg_win_path=None, opacity=None, disable=False):
     raw_text = settings_path.read_text(encoding="utf-8-sig")
     current = json.loads(strip_jsonc(raw_text))
@@ -512,18 +530,24 @@ def update_wt_background(settings_path, backup_dir, bg_win_path=None, opacity=No
 
     profiles = current.setdefault("profiles", {})
     defaults = profiles.setdefault("defaults", {})
-    # Never leave Hyperion background leaking onto Windows PowerShell / CMD via global defaults
-    if isinstance(defaults, dict) and "hyperion" in str(defaults.get("backgroundImage", "")).lower():
-        defaults.pop("backgroundImage", None)
-        defaults.pop("backgroundImageOpacity", None)
-        defaults.pop("backgroundImageAlignment", None)
-        defaults.pop("backgroundImageStretchMode", None)
-    if isinstance(defaults, dict) and defaults.get("colorScheme") == "Hyperion Carbon":
-        defaults.pop("colorScheme", None)
+    in_stealth_session = os.environ.get("HYPERION_AUTH_SESSION") == "1"
 
-    target = _find_wsl_wt_profile(current)
-    if target is None:
+    if in_stealth_session:
+        # Active authenticated stealth session (e.g. `wsl -u kaze corax` inside PowerShell):
+        # update defaults live for this session; hyperion-gate strips it back on exit.
         target = defaults
+    else:
+        # Normal non-stealth mode: never leak Hyperion wallpaper onto Windows PowerShell / CMD
+        if isinstance(defaults, dict) and "hyperion" in str(defaults.get("backgroundImage", "")).lower():
+            defaults.pop("backgroundImage", None)
+            defaults.pop("backgroundImageOpacity", None)
+            defaults.pop("backgroundImageAlignment", None)
+            defaults.pop("backgroundImageStretchMode", None)
+        if isinstance(defaults, dict) and defaults.get("colorScheme") == "Hyperion Carbon":
+            defaults.pop("colorScheme", None)
+        target = _find_wsl_wt_profile(current)
+        if target is None:
+            target = defaults
 
     if disable:
         target.pop("backgroundImage", None)
@@ -1725,17 +1749,19 @@ def _cmd_stealth_isolate():
         finally:
             tmp_uninst.unlink(missing_ok=True)
 
-    print(f"\n{BDR}┌─{RST} {GRN}DUAL-USER STEALTH READY{RST} {BDR}{'─' * 42}┐{RST}")
-    print(f"{BDR}│{RST}  Plain {'wsl' if wsl_env else 'login':<8}  {WHT}{decoy_user}{RST} {DIM}(vanilla Linux, zero Hyperion TUI & zero wallpaper){RST}")
+    box_rows = [
+        f"Plain {'wsl' if wsl_env else 'login':<8}  {WHT}{decoy_user}{RST} {DIM}(vanilla Linux · zero TUI & zero wallpaper){RST}",
+    ]
     if wsl_env:
-        print(f"{BDR}│{RST}  Enter Hyperion  {BLU}wsl -u {op_user} {keyword}{RST} {DIM}(1x passphrase -> Hyperion -> exit to PowerShell){RST}")
-        print(f"{BDR}│{RST}  Apply now       {AMB}Run 'wsl --shutdown' once in PowerShell so default={decoy_user} activates!{RST}")
+        box_rows.append(f"Enter Hyperion  {BLU}wsl -u {op_user} {keyword}{RST} {DIM}(1x passphrase · live bg · exit to PowerShell){RST}")
+        box_rows.append(f"Apply now       {AMB}Run 'wsl --shutdown' once in PowerShell for default={decoy_user}{RST}")
     else:
-        print(f"{BDR}│{RST}  Enter Hyperion  {BLU}su - {op_user} -c {keyword}{RST} {DIM}(1x passphrase -> Hyperion -> exit cleanly){RST}")
+        box_rows.append(f"Enter Hyperion  {BLU}su - {op_user} -c {keyword}{RST} {DIM}(1x passphrase · auto-locks on exit){RST}")
     if str(repo_dir).startswith(f"/home/{decoy_user}/"):
-        print(f"{BDR}│{RST}  Cleanup tip     {DIM}You can now delete {repo_dir} ('{op_user}' has its own private copy).{RST}")
-    print(f"{BDR}│{RST}  Hardening tip   {DIM}Verify access first, then optionally remove '{decoy_user}' from sudo/wheel.{RST}")
-    print(f"{BDR}└{'─' * 68}┘{RST}\n")
+        box_rows.append(f"Cleanup tip     {DIM}Safe to delete {repo_dir} ('{op_user}' has its own copy){RST}")
+    box_rows.append(f"Hardening tip   {DIM}Verify login first, then optionally drop '{decoy_user}' from sudo{RST}")
+
+    print("\n" + render_box("DUAL-USER STEALTH READY", box_rows, title_color=GRN) + "\n")
     return 0
 
 

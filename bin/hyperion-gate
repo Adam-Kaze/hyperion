@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 """Hyperion Cryptographic Auth Gate for Stealth & Secret-Keyword Logins."""
 
+import base64
 import getpass
 import hmac
+import json
 import os
+import platform
+import re
+import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +20,7 @@ ENV_FILE = CONF_DIR / "hyperion.env"
 LOCAL_BIN = HOME / ".local/bin"
 CORE_CIPHER = HOME / ".local/share/.sysdata/.core"
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 BDR = "\033[38;2;48;54;61m" if USE_COLOR else ""
 DIM = "\033[38;2;110;118;129m" if USE_COLOR else ""
@@ -23,6 +30,251 @@ GRN = "\033[38;2;86;211;100m" if USE_COLOR else ""
 AMB = "\033[38;2;227;179;65m" if USE_COLOR else ""
 RED = "\033[38;2;248;81;73m" if USE_COLOR else ""
 RST = "\033[0m" if USE_COLOR else ""
+
+
+def vlen(s):
+    return len(ANSI_RE.sub("", s))
+
+
+def render_box(title, rows, title_color=WHT, min_inner=52):
+    """Render a pixel-aligned Unicode box whose top, body, and bottom match exact visual width."""
+    max_row = max((vlen(r) for r in rows), default=0)
+    inner = max(min_inner, len(title) + 6, max_row + 4)
+    top_fill = inner - len(title) - 3
+    lines = [f"{BDR}┌─{RST} {title_color}{title}{RST} {BDR}{'─' * top_fill}┐{RST}"]
+    for r in rows:
+        pad = inner - 2 - vlen(r)
+        lines.append(f"{BDR}│{RST}  {r}{' ' * max(0, pad)}{BDR}│{RST}")
+    lines.append(f"{BDR}└{'─' * inner}┘{RST}")
+    return "\n".join(lines)
+
+
+def is_wsl():
+    if (
+        os.environ.get("WSL_DISTRO_NAME")
+        or os.environ.get("WSL_INTEROP")
+        or os.path.exists("/proc/sys/fs/binfmt_misc/WSLInterop")
+    ):
+        return True
+    try:
+        return "microsoft" in platform.release().lower()
+    except Exception:
+        return False
+
+
+def strip_jsonc(text):
+    out = []
+    i, n, in_str = 0, len(text), False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    cleaned = "".join(out)
+    result = []
+    i, n, in_str = 0, len(cleaned), False
+    while i < n:
+        ch = cleaned[i]
+        if in_str:
+            result.append(ch)
+            if ch == "\\" and i + 1 < n:
+                result.append(cleaned[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            result.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and cleaned[j] in " \t\r\n":
+                j += 1
+            if j < n and cleaned[j] in "}]":
+                i += 1
+                continue
+        result.append(ch)
+        i += 1
+    return "".join(result)
+
+
+def _get_win_paths_and_wt():
+    if not is_wsl():
+        return None, None
+    ps = shutil.which("powershell.exe") or "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+    if not os.path.exists(ps):
+        return None, None
+    script = (
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+        "$u=[Environment]::GetFolderPath('UserProfile');"
+        "$l=[Environment]::GetFolderPath('LocalApplicationData');"
+        "Write-Output \"$u|$l\""
+    )
+    enc = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    try:
+        res = subprocess.run(
+            [ps, "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+            capture_output=True, text=True, timeout=8,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None, None
+        parts = res.stdout.strip().splitlines()[-1].split("|", 1)
+        if len(parts) != 2:
+            return None, None
+        u_win, l_win = parts[0].strip(), parts[1].strip()
+        wslpath = shutil.which("wslpath")
+
+        def to_unix(wp):
+            if wslpath:
+                r = subprocess.run([wslpath, "-u", wp], capture_output=True, text=True)
+                if r.returncode == 0 and r.stdout.strip():
+                    return r.stdout.strip()
+            m = re.match(r"^([A-Za-z]):[\\/](.*)$", wp)
+            return f"/mnt/{m.group(1).lower()}/{m.group(2).replace(chr(92), '/')}" if m else None
+
+        u_wsl, l_wsl = to_unix(u_win), to_unix(l_win)
+        if not u_wsl or not l_wsl:
+            return None, None
+        wt = None
+        for rel in (
+            "Packages/Microsoft.WindowsTerminal_8wekyb3d8bbwe/LocalState/settings.json",
+            "Packages/Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe/LocalState/settings.json",
+            "Microsoft/Windows Terminal/settings.json",
+        ):
+            cand = Path(l_wsl) / rel
+            if cand.exists():
+                wt = cand
+                break
+        return {"user_win": u_win, "user_wsl": u_wsl}, wt
+    except Exception:
+        return None, None
+
+
+def _read_env_map(core_mount=""):
+    vals = {}
+    for p in (ENV_FILE, Path(core_mount) / "hyperion.env" if core_mount else Path("")):
+        if p and p.is_file():
+            for raw in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = raw.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                v = v.strip().strip('"').strip("'")
+                vals[k.strip()] = v
+    return vals
+
+
+def _wt_activate_session_bg(core_mount=""):
+    """Temporarily enable Hyperion Carbon wallpaper in Windows Terminal ONLY for this authenticated session."""
+    env_map = _read_env_map(core_mount)
+    if env_map.get("HYPERION_BG_IMAGE", "").strip().lower() == "off":
+        return None
+    win_paths, wt_settings = _get_win_paths_and_wt()
+    if not win_paths or not wt_settings:
+        return None
+
+    # Resolve desired wallpaper & opacity
+    bg_win = env_map.get("HYPERION_BG_IMAGE", "").strip()
+    if not bg_win or not re.match(r"^[A-Za-z]:[\\/]", bg_win):
+        wall_wsl = Path(win_paths["user_wsl"]) / "Pictures/Wallpaper/Hyperion-BG.jpg"
+        if not wall_wsl.is_file():
+            local_bg = CONF_DIR / "Hyperion-BG.jpg"
+            if local_bg.is_file():
+                try:
+                    wall_wsl.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(local_bg, wall_wsl)
+                except Exception:
+                    return None
+            else:
+                return None
+        bg_win = win_paths["user_win"].rstrip("\\") + "\\Pictures\\Wallpaper\\Hyperion-BG.jpg"
+
+    try:
+        opacity = float(env_map.get("HYPERION_BG_OPACITY", "0.28") or "0.28")
+    except Exception:
+        opacity = 0.28
+
+    try:
+        current = json.loads(strip_jsonc(wt_settings.read_text(encoding="utf-8-sig")))
+        profiles = current.setdefault("profiles", {})
+        defaults = profiles.setdefault("defaults", {})
+        saved_keys = {}
+        tracked = (
+            "backgroundImage",
+            "backgroundImageOpacity",
+            "backgroundImageAlignment",
+            "backgroundImageStretchMode",
+            "colorScheme",
+        )
+        for k in tracked:
+            saved_keys[k] = defaults.get(k, None)
+
+        defaults["backgroundImage"] = bg_win
+        defaults["backgroundImageOpacity"] = opacity
+        defaults["backgroundImageAlignment"] = "center"
+        defaults["backgroundImageStretchMode"] = "uniformToFill"
+        # Apply Hyperion Carbon scheme if registered in schemes
+        schemes = current.get("schemes", [])
+        if any(isinstance(s, dict) and s.get("name") == "Hyperion Carbon" for s in schemes):
+            defaults["colorScheme"] = "Hyperion Carbon"
+
+        tmp = wt_settings.with_name("settings.json.hyperion.tmp")
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(current, f, indent=4)
+            f.write("\n")
+        os.replace(tmp, wt_settings)
+        return (wt_settings, saved_keys)
+    except Exception:
+        return None
+
+
+def _wt_restore_session_bg(wt_state):
+    """Immediately strip session wallpaper on logout so PowerShell & decoy user return to vanilla."""
+    if not wt_state:
+        return
+    wt_settings, saved_keys = wt_state
+    try:
+        current = json.loads(strip_jsonc(wt_settings.read_text(encoding="utf-8-sig")))
+        defaults = current.setdefault("profiles", {}).setdefault("defaults", {})
+        for k, prev_val in saved_keys.items():
+            if prev_val is None:
+                defaults.pop(k, None)
+            else:
+                defaults[k] = prev_val
+        tmp = wt_settings.with_name("settings.json.hyperion.tmp")
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(current, f, indent=4)
+            f.write("\n")
+        os.replace(tmp, wt_settings)
+    except Exception:
+        pass
 
 
 def read_expected_users():
@@ -60,14 +312,13 @@ def main():
     allowed_users = read_expected_users()
     os_user = os.environ.get("USER") or getpass.getuser() or "operator"
 
+    subtitle = (
+        f"{DIM}Operator '{os_user}' — Enter session passphrase{RST}"
+        if operator_mode
+        else f"{DIM}Encrypted Session Verification Required{RST}"
+    )
     print()
-    print(f"{BDR}┌─{RST} {WHT}AUTH GATE{RST} {BDR}{'─' * 42}┐{RST}")
-    if operator_mode:
-        lbl = f"Operator '{os_user}' — Enter session passphrase"
-        print(f"{BDR}│{RST}  {DIM}{lbl:<49}{RST}{BDR}│{RST}")
-    else:
-        print(f"{BDR}│{RST}  {DIM}Encrypted Session Verification Required          {RST}{BDR}│{RST}")
-    print(f"{BDR}└{'─' * 53}┘{RST}")
+    print(render_box("AUTH GATE", [subtitle]))
 
     core_mount = ""
     authenticated = False
@@ -112,6 +363,27 @@ def main():
         print(f"\n  {RED}Maximum attempts reached. Session locked.{RST}\n")
         return 1
 
+    wt_state = _wt_activate_session_bg(core_mount)
+    cleaned = {"done": False}
+
+    def cleanup():
+        if cleaned["done"]:
+            return
+        cleaned["done"] = True
+        _wt_restore_session_bg(wt_state)
+        if vault_bin.is_file():
+            subprocess.run([str(vault_bin), "lock-all", "--lazy", "--quiet"], check=False)
+            if has_core_vault:
+                subprocess.run([str(vault_bin), "core-lock"], check=False)
+
+    def handle_term(*_):
+        cleanup()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, handle_term)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, handle_term)
+
     env = dict(os.environ)
     env["HYPERION_AUTH_SESSION"] = "1"
     env["HYPERION_STEALTH_BYPASS"] = "1"
@@ -121,11 +393,7 @@ def main():
     try:
         rc = subprocess.run([str(launch_bin)], env=env).returncode
     finally:
-        # Zero-trace cleanup: lock all unlocked project vaults + core vault immediately on exit
-        if vault_bin.is_file():
-            subprocess.run([str(vault_bin), "lock-all", "--lazy", "--quiet"], check=False)
-            if has_core_vault:
-                subprocess.run([str(vault_bin), "core-lock"], check=False)
+        cleanup()
 
     return rc if not enforce_exit else 0
 

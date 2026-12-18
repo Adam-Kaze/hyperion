@@ -391,18 +391,18 @@ class InstallerUI:
                 f.write(text.rstrip("\n") + "\n")
 
     def banner(self):
-        w = term_width()
-        inner = w - 2
+        sub = "Sovereign Terminal Workspace & Persistent Telemetry HUD"
         left = f" {WHT}HYPERION{RST} "
         tag = "DRY-RUN" if self.dry_run else f"INSTALLER v{VERSION}"
         right = f" {DIM}{tag}{RST} "
         raw_l = len(" HYPERION ")
         raw_r = len(f" {tag} ")
-        fill = max(1, inner - raw_l - raw_r - 2)
-        sub = "Sovereign Terminal Workspace & Persistent Telemetry HUD"
+        inner = max(term_width() - 2, len(sub) + 4, raw_l + raw_r + 4)
+        fill = inner - raw_l - raw_r - 2
+        pad_sub = inner - 2 - len(sub)
         print()
         print(f"{BDR}┌─{RST}{left}{BDR}{'─' * fill}{RST}{right}{BDR}─┐{RST}")
-        print(f"{BDR}│{RST}  {SLV}{sub:<{inner - 2}}{RST}{BDR}│{RST}")
+        print(f"{BDR}│{RST}  {SLV}{sub}{RST}{' ' * max(0, pad_sub)}{BDR}│{RST}")
         print(f"{BDR}└{'─' * inner}┘{RST}")
         print()
 
@@ -1319,12 +1319,8 @@ def main():
         print(f"  {RED}✗ Installation finished with errors.{RST} See log: {DIM}{log_path}{RST}\n")
         return 1
 
-    # Summary Card
-    w = term_width()
-    inner = w - 2
+    # Summary Card (auto-sized so every border row aligns identically)
     status_hdr = "DRY-RUN COMPLETE" if args.dry_run else "HYPERION READY"
-    pad = max(1, inner - len(status_hdr) - 3)
-    print(f"{BDR}┌─{RST} {GRN}{status_hdr}{RST} {BDR}{'─' * pad}┐{RST}")
     summary_rows = [
         f"Operator     {WHT}{operator_name}{RST} {DIM}· {device_name} · WORKSTATION{RST}",
         f"Customize    {BLU}hyperion user{RST}  ·  {BLU}hyperion host{RST}  ·  {BLU}hyperion bg pick{RST}",
@@ -1336,10 +1332,14 @@ def main():
         summary_rows.append(f"Backups      {DIM}{backup_dir}{RST}")
     if wsl_env and configure_visual:
         summary_rows.append(f"Note         {AMB}Restart Windows Terminal once so font & theme apply.{RST}")
+    max_row = max(len(re.sub(r"\x1b\[[0-9;]*m", "", r)) for r in summary_rows)
+    inner = max(term_width() - 2, len(status_hdr) + 5, max_row + 4)
+    pad = inner - len(status_hdr) - 3
+    print(f"{BDR}┌─{RST} {GRN}{status_hdr}{RST} {BDR}{'─' * pad}┐{RST}")
     for row in summary_rows:
         plain_len = len(re.sub(r"\x1b\[[0-9;]*m", "", row))
-        sp = max(0, inner - 2 - plain_len)
-        print(f"{BDR}│{RST}  {row}{' ' * sp}{BDR}│{RST}")
+        sp = inner - 2 - plain_len
+        print(f"{BDR}│{RST}  {row}{' ' * max(0, sp)}{BDR}│{RST}")
     print(f"{BDR}└{'─' * inner}┘{RST}\n")
 
     if interactive and not args.dry_run and not args.no_launch and not os.environ.get("TMUX"):
