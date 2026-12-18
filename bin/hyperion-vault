@@ -172,7 +172,7 @@ def cmd_init(args):
     mnt_dir = mount_path_for(cipher_dir)
 
     print(f"{BLU}[vault]{RST} Initializing AES-256-GCM encrypted vault for {WHT}{label}{RST}...", file=sys.stderr)
-    res = subprocess.run(["gocryptfs", "-q", "-init", str(cipher_dir)])
+    res = subprocess.run(["gocryptfs", "-q", "-init", str(cipher_dir)], stdout=subprocess.DEVNULL)
     if res.returncode != 0:
         shutil.rmtree(cipher_dir, ignore_errors=True)
         return res.returncode
@@ -203,14 +203,14 @@ def cmd_migrate(args):
     ensure_private_dir(mnt_dir)
 
     print(f"{BLU}[vault]{RST} Set a passphrase to encrypt workspace {WHT}{name}{RST}:", file=sys.stderr)
-    init_res = subprocess.run(["gocryptfs", "-q", "-init", str(cipher_dir)])
+    init_res = subprocess.run(["gocryptfs", "-q", "-init", str(cipher_dir)], stdout=subprocess.DEVNULL)
     if init_res.returncode != 0:
         shutil.rmtree(cipher_dir, ignore_errors=True)
         safe_rmdir(mnt_dir)
         return init_res.returncode
 
     print(f"{BLU}[vault]{RST} Unlocking newly created vault to migrate files...", file=sys.stderr)
-    mnt_res = subprocess.run(["gocryptfs", "-q", "-nosyslog", str(cipher_dir), str(mnt_dir)])
+    mnt_res = subprocess.run(["gocryptfs", "-q", "-nosyslog", str(cipher_dir), str(mnt_dir)], stdout=subprocess.DEVNULL)
     if mnt_res.returncode != 0:
         shutil.rmtree(cipher_dir, ignore_errors=True)
         safe_rmdir(mnt_dir)
@@ -276,7 +276,7 @@ def cmd_unlock(args):
     ensure_private_dir(mnt_dir.parent)
     ensure_private_dir(mnt_dir)
     print(f"{AMB}[vault]{RST} Workspace {WHT}{label}{RST} is locked — enter passphrase (valid for this session):", file=sys.stderr)
-    res = subprocess.run(["gocryptfs", "-q", "-nosyslog", str(cipher_dir), str(mnt_dir)])
+    res = subprocess.run(["gocryptfs", "-q", "-nosyslog", str(cipher_dir), str(mnt_dir)], stdout=subprocess.DEVNULL)
     if res.returncode != 0:
         safe_rmdir(mnt_dir)
         return res.returncode
@@ -386,14 +386,14 @@ def cmd_core_init():
         return 0
     ensure_private_dir(CORE_CIPHER)
     print(f"{BLU}[vault]{RST} Set master passphrase for Hyperion encrypted core vault:", file=sys.stderr)
-    res = subprocess.run(["gocryptfs", "-q", "-init", str(CORE_CIPHER)])
+    res = subprocess.run(["gocryptfs", "-q", "-init", str(CORE_CIPHER)], stdout=subprocess.DEVNULL)
     if res.returncode != 0:
         shutil.rmtree(CORE_CIPHER, ignore_errors=True)
         return res.returncode
     # Mount briefly to seed existing workspaces.conf & hyperion.env inside encrypted core
     core_mnt = CORE_MOUNT_BASE / "core"
     ensure_private_dir(core_mnt)
-    if subprocess.run(["gocryptfs", "-q", "-nosyslog", str(CORE_CIPHER), str(core_mnt)]).returncode == 0:
+    if subprocess.run(["gocryptfs", "-q", "-nosyslog", str(CORE_CIPHER), str(core_mnt)], stdout=subprocess.DEVNULL).returncode == 0:
         for fname in ("workspaces.conf", "hyperion.env"):
             src = CONF_DIR / fname
             if src.is_file():
@@ -415,7 +415,7 @@ def cmd_core_unlock(args):
         return 1
     ensure_private_dir(core_mnt.parent)
     ensure_private_dir(core_mnt)
-    res = subprocess.run(["gocryptfs", "-q", "-nosyslog", str(CORE_CIPHER), str(core_mnt)])
+    res = subprocess.run(["gocryptfs", "-q", "-nosyslog", str(CORE_CIPHER), str(core_mnt)], stdout=subprocess.DEVNULL)
     if res.returncode != 0:
         safe_rmdir(core_mnt)
         return res.returncode
