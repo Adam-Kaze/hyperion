@@ -1601,10 +1601,22 @@ def _cmd_stealth_isolate():
             print(f"  {BLU}▸{RST} Set Linux password for {WHT}{uname}{RST} ({role}):")
             subprocess.run(["sudo", "passwd", uname], check=False)
 
-    # 2. Enforce strict 0700 home permissions on operator + fuse group
+    # 2. Enforce strict 0700 home permissions on operator, fuse group & ensure gocryptfs is installed
     subprocess.run(["sudo", "chmod", "700", f"/home/{op_user}"], check=True)
     if subprocess.run(["getent", "group", "fuse"], capture_output=True).returncode == 0:
         subprocess.run(["sudo", "usermod", "-aG", "fuse", op_user], check=False)
+    if not shutil.which("gocryptfs"):
+        print(f"  {BLU}▸{RST} Installing gocryptfs for encrypted vaults...")
+        for mgr, cmd in (
+            ("apt-get", ["sudo", "apt-get", "install", "-y", "-qq", "gocryptfs"]),
+            ("pacman", ["sudo", "pacman", "-S", "--needed", "--noconfirm", "gocryptfs"]),
+            ("dnf", ["sudo", "dnf", "install", "-y", "-q", "gocryptfs"]),
+            ("zypper", ["sudo", "zypper", "--non-interactive", "install", "-y", "gocryptfs"]),
+            ("apk", ["sudo", "apk", "add", "--no-cache", "gocryptfs", "fuse3"]),
+        ):
+            if shutil.which(mgr):
+                subprocess.run(cmd, check=False)
+                break
 
     # 3. On WSL: set /etc/wsl.conf [user] default=<decoy_user> safely + clean WT wallpaper
     if wsl_env:
@@ -1626,11 +1638,17 @@ def _cmd_stealth_isolate():
             except Exception as exc:
                 print(f"  {AMB}!{RST} Could not update Windows Terminal settings.json: {exc}")
 
-    # 4. Ensure Hyperion is installed for operator (skip reinstall if already up-to-date on cur_user)
+    # 4. Stage a private copy of Hyperion repo inside operator's home (avoids 0750 Permission denied across /home users)
+    op_repo = f"/home/{op_user}/.local/share/hyperion-src"
     if op_user != cur_user or not (Path(f"/home/{op_user}/.local/bin/hyperion-gate").is_file()):
         print(f"  {BLU}▸{RST} Provisioning Hyperion inside /home/{op_user}...")
+        subprocess.run(["sudo", "mkdir", "-p", f"/home/{op_user}/.local/share"], check=True)
+        subprocess.run(["sudo", "rm", "-rf", op_repo], check=True)
+        subprocess.run(["sudo", "cp", "-a", str(repo_dir), op_repo], check=True)
+        subprocess.run(["sudo", "chown", "-R", f"{op_user}:{op_user}", f"/home/{op_user}/.local"], check=True)
+        subprocess.run(["sudo", "chmod", "700", op_repo], check=True)
         install_cmd = [
-            "sudo", "-u", op_user, "-H", "bash", str(repo_dir / "install.sh"),
+            "sudo", "-u", op_user, "-H", "bash", f"{op_repo}/install.sh",
             "--quick", "--no-terminal", "--no-font", "--no-launch", "--user", op_user,
         ]
         if subprocess.run(install_cmd).returncode != 0:
@@ -1675,11 +1693,17 @@ def _cmd_stealth_isolate():
     subprocess.run(["sudo", "chmod", "700", f"/home/{op_user}"], check=True)
     print(f"  {GRN}✓{RST} Created private trigger {WHT}{trigger_path}{RST} (chmod 700 · {op_user} only)")
 
-    # 7. Clean any Hyperion traces from decoy user
+    # 7. Clean any Hyperion traces from decoy user via a readable temp uninstaller copy
     uninst = repo_dir / "uninstall.sh"
     if uninst.is_file():
-        subprocess.run(["sudo", "-u", decoy_user, "-H", "bash", str(uninst), "-y"], check=False)
-        print(f"  {GRN}✓{RST} Cleaned Hyperion hooks & binaries from decoy user '{decoy_user}'")
+        tmp_uninst = Path(tempfile.gettempdir()) / f"hyperion-uninstall-{os.getpid()}.sh"
+        try:
+            shutil.copy2(uninst, tmp_uninst)
+            os.chmod(tmp_uninst, 0o755)
+            subprocess.run(["sudo", "-u", decoy_user, "-H", "bash", str(tmp_uninst), "-y", "--purge"], check=False)
+            print(f"  {GRN}✓{RST} Cleaned Hyperion hooks, binaries & config traces from decoy user '{decoy_user}'")
+        finally:
+            tmp_uninst.unlink(missing_ok=True)
 
     print(f"\n{BDR}┌─{RST} {GRN}DUAL-USER STEALTH READY{RST} {BDR}{'─' * 42}┐{RST}")
     print(f"{BDR}│{RST}  Plain {'wsl' if wsl_env else 'login':<8}  {WHT}{decoy_user}{RST} {DIM}(vanilla Linux, zero Hyperion TUI & zero wallpaper){RST}")
@@ -1688,6 +1712,8 @@ def _cmd_stealth_isolate():
         print(f"{BDR}│{RST}  Apply now       {AMB}Run 'wsl --shutdown' once in PowerShell so default={decoy_user} activates!{RST}")
     else:
         print(f"{BDR}│{RST}  Enter Hyperion  {BLU}su - {op_user} -c {keyword}{RST} {DIM}(1x passphrase -> Hyperion -> exit cleanly){RST}")
+    if str(repo_dir).startswith(f"/home/{decoy_user}/"):
+        print(f"{BDR}│{RST}  Cleanup tip     {DIM}You can now delete {repo_dir} ('{op_user}' has its own private copy).{RST}")
     print(f"{BDR}│{RST}  Hardening tip   {DIM}Verify access first, then optionally remove '{decoy_user}' from sudo/wheel.{RST}")
     print(f"{BDR}└{'─' * 68}┘{RST}\n")
     return 0
