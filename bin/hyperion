@@ -25,6 +25,9 @@ DEFAULT_VERSION = "1.1.0"
 DEFAULT_REPO = "Adam-Kaze/hyperion"
 WT_WSL_NAMESPACE = uuid.UUID("2bde4a90-d05f-401c-9492-e40884ead1d8")
 STEALTH_PROFILE_GUID = "{f7a1c0de-4859-5045-5249-4f4e53544c54}"
+WSL_GENERIC_PROFILE_GUID = "{a92d8f44-4859-5045-5249-4f4e57534c01}"
+PS_HOOK_START = "# >>> hyperion wsl handoff >>>"
+PS_HOOK_END = "# <<< hyperion wsl handoff <<<"
 NON_WSL_PROFILE_KEYWORDS = (
     "powershell", "pwsh", "command prompt", "cmd", "azure", "cloud shell",
     "developer command", "developer powershell", "git bash", "mingw", "msys", "cygwin", "anaconda",
@@ -447,18 +450,28 @@ def _get_win_profile_paths():
         "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
         "$u=[Environment]::GetFolderPath('UserProfile');"
         "$l=[Environment]::GetFolderPath('LocalApplicationData');"
-        "Write-Output \"$u|$l\""
+        "$a=[Environment]::GetFolderPath('ApplicationData');"
+        "$d=[Environment]::GetFolderPath('MyDocuments');"
+        "Write-Output \"$u|$l|$a|$d\""
     )
     try:
         res = _run_ps(script, timeout=12)
         if res and res.returncode == 0 and res.stdout.strip():
-            parts = res.stdout.strip().splitlines()[-1].split("|", 1)
-            if len(parts) == 2 and parts[0] and parts[1]:
+            parts = res.stdout.strip().splitlines()[-1].split("|")
+            if len(parts) >= 2 and parts[0] and parts[1]:
+                u_win = parts[0].strip()
+                l_win = parts[1].strip()
+                a_win = parts[2].strip() if len(parts) >= 3 else ""
+                d_win = parts[3].strip() if len(parts) >= 4 else ""
                 return {
-                    "user_win": parts[0].strip(),
-                    "local_win": parts[1].strip(),
-                    "user_wsl": _wslpath_to_unix(parts[0].strip()),
-                    "local_wsl": _wslpath_to_unix(parts[1].strip()),
+                    "user_win": u_win,
+                    "local_win": l_win,
+                    "appdata_win": a_win,
+                    "docs_win": d_win,
+                    "user_wsl": _wslpath_to_unix(u_win),
+                    "local_wsl": _wslpath_to_unix(l_win),
+                    "appdata_wsl": _wslpath_to_unix(a_win) if a_win else None,
+                    "docs_wsl": _wslpath_to_unix(d_win) if d_win else None,
                 }
     except Exception:
         pass
@@ -661,7 +674,7 @@ def update_wt_background(settings_path, backup_dir, bg_win_path=None, opacity=No
         )
         targets = [stealth_prof] if stealth_prof is not None else [defaults]
     else:
-        # Normal non-stealth mode: clean any leaked Hyperion wallpaper from defaults (keep PowerShell/CMD/Git Bash spotless)
+        # Normal non-stealth mode: clean any leaked Hyperion wallpaper from defaults & purge orphaned stealth profiles
         if isinstance(defaults, dict) and "hyperion" in str(defaults.get("backgroundImage", "")).lower():
             defaults.pop("backgroundImage", None)
             defaults.pop("backgroundImageOpacity", None)
@@ -669,6 +682,26 @@ def update_wt_background(settings_path, backup_dir, bg_win_path=None, opacity=No
             defaults.pop("backgroundImageStretchMode", None)
         if isinstance(defaults, dict) and defaults.get("colorScheme") == "Hyperion Carbon":
             defaults.pop("colorScheme", None)
+        plist[:] = [
+            p for p in plist
+            if not (isinstance(p, dict) and str(p.get("guid", "")).strip().lower() == STEALTH_PROFILE_GUID.lower())
+        ]
+        # Ensure static generic 'WSL' profile (commandline: wsl.exe) exists for raw wsl.exe launches
+        has_generic_wsl = any(
+            isinstance(p, dict) and not _is_non_wsl_profile(p) and (
+                str(p.get("name", "")).strip().lower() == "wsl"
+                or str(p.get("commandline", "")).strip().lower() in ("wsl.exe", "wsl")
+                or str(p.get("guid", "")).strip().lower() == WSL_GENERIC_PROFILE_GUID.lower()
+            )
+            for p in plist
+        )
+        if not has_generic_wsl:
+            plist.append({
+                "guid": WSL_GENERIC_PROFILE_GUID,
+                "hidden": False,
+                "name": "WSL",
+                "commandline": "wsl.exe",
+            })
         active_prof = _find_wsl_wt_profile(current, create_if_missing=True)
         targets = [p for p in plist if _is_wsl_wt_profile(p)]
         if active_prof is not None and active_prof not in targets:
@@ -719,11 +752,12 @@ def strip_wt_background(settings_path, backup_dir):
     plist = profiles.get("list", []) if isinstance(profiles, dict) else []
     changed = False
 
-    # Remove any temporary hidden stealth profile
+    # Remove temporary hidden stealth profile (even after forced X/crash) & our auto-created generic WSL profile
     before_len = len(plist)
+    drop_guids = {STEALTH_PROFILE_GUID.lower(), WSL_GENERIC_PROFILE_GUID.lower()}
     plist[:] = [
         p for p in plist
-        if not (isinstance(p, dict) and str(p.get("guid", "")).strip().lower() == STEALTH_PROFILE_GUID.lower())
+        if not (isinstance(p, dict) and str(p.get("guid", "")).strip().lower() in drop_guids)
     ]
     if len(plist) != before_len:
         changed = True
@@ -762,6 +796,294 @@ def strip_wt_background(settings_path, backup_dir):
             f.write("\n")
         os.replace(tmp_path, settings_path)
     return changed
+
+
+def _strip_ps_handoff_file(profile_path):
+    p = Path(profile_path)
+    if not p.is_file():
+        return False
+    orig = p.read_text(encoding="utf-8-sig", errors="ignore")
+    if PS_HOOK_START not in orig:
+        return False
+    lines = orig.splitlines()
+    out = []
+    i = 0
+    while i < len(lines):
+        if lines[i].strip() == PS_HOOK_START:
+            i += 1
+            while i < len(lines) and lines[i].strip() != PS_HOOK_END:
+                i += 1
+            if i < len(lines) and lines[i].strip() == PS_HOOK_END:
+                i += 1
+            continue
+        out.append(lines[i])
+        i += 1
+    while out and out[-1].strip() == "":
+        out.pop()
+    with open(p, "w", encoding="utf-8", newline="\n") as f:
+        if out:
+            f.write("\n".join(out) + "\n")
+    return True
+
+
+def _render_ps_wsl_handoff_block(active_profile):
+    safe_prof = str(active_profile or "WSL").replace("'", "''")
+    return (
+        f"{PS_HOOK_START}\n"
+        "function global:wsl {\n"
+        "    $wslExe = Join-Path $env:SystemRoot 'System32\\wsl.exe'\n"
+        "    $wtExe  = Join-Path $env:LOCALAPPDATA 'Microsoft\\WindowsApps\\wt.exe'\n"
+        "    $isInteractive = $true\n"
+        "    try {\n"
+        "        if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected -or $MyInvocation.ExpectingInput) {\n"
+        "            $isInteractive = $false\n"
+        "        }\n"
+        "    } catch { $isInteractive = $false }\n"
+        "    if (-not $isInteractive -or -not (Test-Path $wtExe)) {\n"
+        "        & $wslExe @args\n"
+        "        return\n"
+        "    }\n"
+        f"    $targetProfile = '{safe_prof}'\n"
+        "    $handoff = $false\n"
+        "    if ($args.Count -eq 0) {\n"
+        "        $handoff = $true\n"
+        "    } elseif ($args.Count -eq 2 -and ($args[0] -eq '-d' -or $args[0] -eq '--distribution')) {\n"
+        "        $targetProfile = [string]$args[1]\n"
+        "        $handoff = $true\n"
+        "    }\n"
+        "    if ($handoff) {\n"
+        "        if ($env:WT_SESSION) {\n"
+        "            & $wtExe -w 0 new-tab --profile $targetProfile\n"
+        "        } else {\n"
+        "            & $wtExe new-tab --profile $targetProfile\n"
+        "        }\n"
+        "        return\n"
+        "    }\n"
+        "    & $wslExe @args\n"
+        "}\n"
+        f"{PS_HOOK_END}\n"
+    )
+
+
+def _patch_ps_handoff_file(profile_path, block_text, backup_dir=None):
+    p = Path(profile_path)
+    orig = p.read_text(encoding="utf-8-sig", errors="ignore") if p.is_file() else ""
+    if p.is_file() and backup_dir is not None:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p, backup_dir / f"{p.parent.name}-{p.name}")
+        orig_bak = p.with_name(f"{p.name}.hyperion-bak")
+        if not orig_bak.exists():
+            shutil.copy2(p, orig_bak)
+    lines = orig.splitlines()
+    out, i = [], 0
+    while i < len(lines):
+        if lines[i].strip() == PS_HOOK_START:
+            i += 1
+            while i < len(lines) and lines[i].strip() != PS_HOOK_END:
+                i += 1
+            if i < len(lines) and lines[i].strip() == PS_HOOK_END:
+                i += 1
+            continue
+        out.append(lines[i])
+        i += 1
+    while out and out[-1].strip() == "":
+        out.pop()
+    if out:
+        out.append("")
+    out.extend(block_text.rstrip("\n").splitlines())
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(out) + "\n")
+
+
+def _install_windows_wsl_handoff(win_paths, backup_dir):
+    """Sync PowerShell $PROFILE wsl handoff, Start Menu 'Hyperion WSL.lnk' & interactive CMD doskey shim (Stealth OFF)."""
+    if not win_paths or not win_paths.get("user_wsl"):
+        return False
+    distro = os.environ.get("WSL_DISTRO_NAME", "").strip() or "WSL"
+    wt_s = _find_wt_settings(win_paths)
+    if wt_s and wt_s.is_file():
+        try:
+            cur_wt = json.loads(strip_jsonc(wt_s.read_text(encoding="utf-8-sig")))
+            matched = _find_wsl_wt_profile(cur_wt, create_if_missing=False)
+            if matched and matched.get("name"):
+                distro = str(matched["name"]).strip()
+        except Exception:
+            pass
+
+    changed = False
+    docs_wsl = Path(win_paths["docs_wsl"]) if win_paths.get("docs_wsl") else (Path(win_paths["user_wsl"]) / "Documents")
+    block = _render_ps_wsl_handoff_block(distro)
+    ps_targets = [docs_wsl / "WindowsPowerShell/Microsoft.PowerShell_profile.ps1"]
+    if (docs_wsl / "PowerShell").is_dir() or shutil.which("pwsh.exe"):
+        ps_targets.append(docs_wsl / "PowerShell/Microsoft.PowerShell_profile.ps1")
+    for pf in ps_targets:
+        try:
+            _patch_ps_handoff_file(pf, block, backup_dir=backup_dir)
+            changed = True
+        except Exception:
+            pass
+
+    safe_distro_ps = distro.replace("'", "''")
+    sc_ps = f"""
+$ErrorActionPreference = 'SilentlyContinue'
+$wt = Join-Path $env:LOCALAPPDATA 'Microsoft\\WindowsApps\\wt.exe'
+$wslIcon = Join-Path $env:SystemRoot 'System32\\wsl.exe,0'
+$programs = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'Microsoft\\Windows\\Start Menu\\Programs'
+if ((Test-Path $wt) -and (Test-Path $programs)) {{
+    $ws = New-Object -ComObject WScript.Shell
+    $sc = $ws.CreateShortcut((Join-Path $programs 'Hyperion WSL.lnk'))
+    $sc.TargetPath = $wt
+    $sc.Arguments = '-p "{safe_distro_ps}"'
+    $sc.WorkingDirectory = $env:USERPROFILE
+    $sc.IconLocation = $wslIcon
+    $sc.Description = 'Hyperion Sovereign Terminal Workspace'
+    $sc.Save()
+}}
+$eff = Get-ExecutionPolicy
+$cur = Get-ExecutionPolicy -Scope CurrentUser
+if ($eff -eq 'Restricted' -and ($cur -eq 'Undefined' -or $cur -eq 'Restricted')) {{
+    try {{ Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force }} catch {{}}
+}}
+"""
+    try:
+        res = _run_ps(sc_ps, timeout=18)
+        if res and res.returncode == 0:
+            changed = True
+    except Exception:
+        pass
+
+    # Interactive CMD doskey shim
+    try:
+        user_wsl = Path(win_paths["user_wsl"])
+        safe_distro_cmd = distro.replace('"', "")
+        shim_body = (
+            "@echo off\r\nsetlocal\r\n"
+            'if "%~1"=="" goto :handoff_default\r\n'
+            'if /I "%~1"=="-d" if not "%~2"=="" if "%~3"=="" goto :handoff_distro\r\n'
+            'if /I "%~1"=="--distribution" if not "%~2"=="" if "%~3"=="" goto :handoff_distro\r\n'
+            '"%SystemRoot%\\System32\\wsl.exe" %*\r\nexit /b %ERRORLEVEL%\r\n\r\n'
+            ":handoff_default\r\n"
+            'if not exist "%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe" ("%SystemRoot%\\System32\\wsl.exe" & exit /b %ERRORLEVEL%)\r\n'
+            f'if defined WT_SESSION (start "" "%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe" -w 0 new-tab --profile "{safe_distro_cmd}") else (start "" "%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe" new-tab --profile "{safe_distro_cmd}")\r\n'
+            "exit /b 0\r\n\r\n"
+            ":handoff_distro\r\n"
+            'if not exist "%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe" ("%SystemRoot%\\System32\\wsl.exe" %* & exit /b %ERRORLEVEL%)\r\n'
+            'if defined WT_SESSION (start "" "%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe" -w 0 new-tab --profile "%~2") else (start "" "%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe" new-tab --profile "%~2")\r\n'
+            "exit /b 0\r\n"
+        )
+        init_body = (
+            "@echo off\r\nsetlocal EnableExtensions\r\n"
+            'set "_hcl=%CMDCMDLINE:"=%"\r\n'
+            'if /I not "%_hcl: /c =%"=="%_hcl%" exit /b 0\r\n'
+            'if /I not "%_hcl: /k =%"=="%_hcl%" exit /b 0\r\n'
+            "endlocal\r\n"
+            'if exist "%USERPROFILE%\\.hyperion-wsl-shim.cmd" ("%SystemRoot%\\System32\\doskey.exe" wsl="%USERPROFILE%\\.hyperion-wsl-shim.cmd" $*)\r\n'
+        )
+        (user_wsl / ".hyperion-wsl-shim.cmd").write_bytes(shim_body.encode("utf-8"))
+        (user_wsl / ".hyperion-cmd-init.cmd").write_bytes(init_body.encode("utf-8"))
+        autorun_ps = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$reg = 'HKCU:\Software\Microsoft\Command Processor'
+if (-not (Test-Path $reg)) { New-Item -Path $reg -Force | Out-Null }
+$cur = [string](Get-ItemProperty -Path $reg -Name 'AutoRun' -ErrorAction SilentlyContinue).AutoRun
+$clause = 'if exist "%USERPROFILE%\.hyperion-cmd-init.cmd" call "%USERPROFILE%\.hyperion-cmd-init.cmd"'
+$cleaned = ($cur -split '\s*&\s*' | Where-Object { $_ -and $_ -notmatch '\.hyperion-cmd-init\.cmd' }) -join ' & '
+$next = if ($cleaned) { "$cleaned & $clause" } else { $clause }
+Set-ItemProperty -Path $reg -Name 'AutoRun' -Value $next -Type ExpandString
+"""
+        _run_ps(autorun_ps, timeout=15)
+        changed = True
+    except Exception:
+        pass
+    return changed
+
+
+def remove_windows_wsl_handoff(win_paths):
+    """Remove Start Menu 'Hyperion WSL.lnk', PowerShell $PROFILE wsl block & CMD AutoRun shim (Stealth ON / Uninstall)."""
+    if not win_paths or not win_paths.get("user_wsl"):
+        return False
+    removed_any = False
+
+    # 1. Strip delimited wsl handoff block from PowerShell 5.1 & PowerShell 7+ profiles
+    docs_wsl = Path(win_paths["docs_wsl"]) if win_paths.get("docs_wsl") else (Path(win_paths["user_wsl"]) / "Documents")
+    for pf in (
+        docs_wsl / "WindowsPowerShell/Microsoft.PowerShell_profile.ps1",
+        docs_wsl / "PowerShell/Microsoft.PowerShell_profile.ps1",
+    ):
+        try:
+            if _strip_ps_handoff_file(pf):
+                removed_any = True
+        except Exception:
+            pass
+
+    # 2. Remove Start Menu 'Hyperion WSL.lnk' & restore any backed-up user shortcuts from manifest
+    appdata_wsl = Path(win_paths["appdata_wsl"]) if win_paths.get("appdata_wsl") else (Path(win_paths["user_wsl"]) / "AppData/Roaming")
+    hyp_lnk = appdata_wsl / "Microsoft/Windows/Start Menu/Programs/Hyperion WSL.lnk"
+    try:
+        if hyp_lnk.is_file():
+            hyp_lnk.unlink(missing_ok=True)
+            removed_any = True
+    except Exception:
+        pass
+
+    manifest_wsl = CONF_DIR / "backups/shortcuts/manifest.json"
+    if manifest_wsl.is_file():
+        try:
+            entries = json.loads(manifest_wsl.read_text(encoding="utf-8"))
+            if isinstance(entries, list) and entries:
+                payload = json.dumps(entries).replace("'", "''")
+                restore_ps = f"""
+$ErrorActionPreference = 'SilentlyContinue'
+$ws = New-Object -ComObject WScript.Shell
+$items = '{payload}' | ConvertFrom-Json
+foreach ($it in $items) {{
+    if ($it.Path -and (Test-Path $it.Path)) {{
+        $sc = $ws.CreateShortcut($it.Path)
+        if ($it.TargetPath) {{ $sc.TargetPath = $it.TargetPath }}
+        $sc.Arguments = [string]$it.Arguments
+        if ($it.WorkingDirectory) {{ $sc.WorkingDirectory = $it.WorkingDirectory }}
+        if ($it.IconLocation) {{ $sc.IconLocation = $it.IconLocation }}
+        $sc.Save()
+    }}
+}}
+"""
+                _run_ps(restore_ps, timeout=18)
+                removed_any = True
+            manifest_wsl.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    # 3. Clean CMD AutoRun clause & remove .hyperion-*.cmd shims
+    user_wsl = Path(win_paths["user_wsl"])
+    for fname in (".hyperion-cmd-init.cmd", ".hyperion-wsl-shim.cmd"):
+        fp = user_wsl / fname
+        try:
+            if fp.is_file():
+                fp.unlink(missing_ok=True)
+                removed_any = True
+        except Exception:
+            pass
+    clean_cmd_ps = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$reg = 'HKCU:\Software\Microsoft\Command Processor'
+if (Test-Path $reg) {
+    $cur = [string](Get-ItemProperty -Path $reg -Name 'AutoRun' -ErrorAction SilentlyContinue).AutoRun
+    if ($cur -match '\.hyperion-cmd-init\.cmd') {
+        $cleaned = ($cur -split '\s*&\s*' | Where-Object { $_ -and $_ -notmatch '\.hyperion-cmd-init\.cmd' }) -join ' & '
+        if ($cleaned) {
+            Set-ItemProperty -Path $reg -Name 'AutoRun' -Value $cleaned -Type ExpandString
+        } else {
+            Remove-ItemProperty -Path $reg -Name 'AutoRun' -ErrorAction SilentlyContinue
+        }
+    }
+}
+"""
+    try:
+        _run_ps(clean_cmd_ps, timeout=15)
+    except Exception:
+        pass
+    return removed_any
 
 
 def merge_wsl_conf(raw_text, default_user):
@@ -1963,15 +2285,35 @@ def cmd_repair(args):
 
     # 2e. Platform & Terminal Visual Reconfiguration (Ubuntu 24.04->26.04, Ubuntu->Kali/CachyOS)
     if wsl_env:
-        if not stealth_on:
-            wp = _get_win_profile_paths()
-            wt_s = _find_wt_settings(wp)
+        wp = _get_win_profile_paths()
+        wt_s = _find_wt_settings(wp)
+        if stealth_on:
+            # Sweep orphaned STEALTH_PROFILE_GUID if a previous stealth tab was closed forcibly (X button / crash)
+            if wt_s and os.environ.get("HYPERION_AUTH_SESSION") != "1":
+                try:
+                    cur_wt = json.loads(strip_jsonc(wt_s.read_text(encoding="utf-8-sig")))
+                    plist = cur_wt.get("profiles", {}).get("list", [])
+                    has_orphan = any(
+                        isinstance(p, dict) and str(p.get("guid", "")).strip().lower() == STEALTH_PROFILE_GUID.lower()
+                        for p in plist
+                    )
+                    if has_orphan:
+                        if not check_only:
+                            strip_wt_background(wt_s, backup_dir)
+                        repairs.append("Removed orphaned stealth profile from Windows Terminal settings.json")
+                except Exception:
+                    pass
+        else:
             if wt_s:
                 try:
                     cur_wt = json.loads(strip_jsonc(wt_s.read_text(encoding="utf-8-sig")))
                     matched = _find_wsl_wt_profile(cur_wt, create_if_missing=False)
                     bg_disabled = env_map.get("HYPERION_BG_IMAGE", "").strip().lower() == "off"
-                    needs_wt_reconfig = full_mode or (matched is None) or (
+                    has_orphan = any(
+                        isinstance(p, dict) and str(p.get("guid", "")).strip().lower() == STEALTH_PROFILE_GUID.lower()
+                        for p in cur_wt.get("profiles", {}).get("list", [])
+                    )
+                    needs_wt_reconfig = full_mode or has_orphan or (matched is None) or (
                         not bg_disabled and not matched.get("backgroundImage")
                     ) or (matched.get("colorScheme") != "Hyperion Carbon")
                     if needs_wt_reconfig:
@@ -1983,6 +2325,7 @@ def cmd_repair(args):
                                     dst_wsl = Path(wp["user_wsl"]) / "Pictures/Wallpaper/Hyperion-BG.jpg"
                                     dst_wsl.parent.mkdir(parents=True, exist_ok=True)
                                     if default_img.resolve() != dst_wsl.resolve():
+                                        _backup_wallpaper_if_exists(dst_wsl, backup_dir)
                                         shutil.copy2(default_img, dst_wsl)
                                     bg_win = wp["user_win"].rstrip("\\") + "\\Pictures\\Wallpaper\\Hyperion-BG.jpg"
                             try:
@@ -1994,20 +2337,26 @@ def cmd_repair(args):
                             elif bg_win:
                                 update_wt_background(wt_s, backup_dir, bg_win_path=bg_win, opacity=eff_op)
                             cur_wt2 = json.loads(strip_jsonc(wt_s.read_text(encoding="utf-8-sig")))
-                            prof2 = _find_wsl_wt_profile(cur_wt2, create_if_missing=True)
-                            if prof2 is not None:
-                                has_scheme = any(
-                                    isinstance(s, dict) and s.get("name") == "Hyperion Carbon"
-                                    for s in cur_wt2.get("schemes", [])
-                                )
-                                if has_scheme and prof2.get("colorScheme") != "Hyperion Carbon":
-                                    prof2["colorScheme"] = "Hyperion Carbon"
+                            has_scheme = any(
+                                isinstance(s, dict) and s.get("name") == "Hyperion Carbon"
+                                for s in cur_wt2.get("schemes", [])
+                            )
+                            if has_scheme:
+                                wt_dirty = False
+                                for prof2 in cur_wt2.get("profiles", {}).get("list", []):
+                                    if _is_wsl_wt_profile(prof2) and prof2.get("colorScheme") != "Hyperion Carbon":
+                                        prof2["colorScheme"] = "Hyperion Carbon"
+                                        wt_dirty = True
+                                if wt_dirty:
                                     tmp_p = wt_s.with_name("settings.json.hyperion.tmp")
                                     with open(tmp_p, "w", encoding="utf-8", newline="\n") as f:
                                         json.dump(cur_wt2, f, indent=4)
                                         f.write("\n")
                                     os.replace(tmp_p, wt_s)
-                        repairs.append(f"Reconfigured Windows Terminal profile for '{wsl_distro or 'WSL'}'")
+                        repairs.append(f"Reconfigured Windows Terminal WSL profiles for '{wsl_distro or 'WSL'}'")
+                    if (full_mode or drifts) and wp and not check_only:
+                        if _install_windows_wsl_handoff(wp, backup_dir):
+                            repairs.append(f"Synced PowerShell/CMD/Start Menu WSL handoff -> '{wsl_distro or 'WSL'}'")
                 except Exception as exc:
                     warnings.append(f"Could not inspect Windows Terminal settings.json ({exc})")
     else:
@@ -2305,6 +2654,12 @@ def cmd_upgrade(args):
 
 
 def cmd_uninstall(args):
+    env_un = dict(os.environ)
+    if is_wsl():
+        wp = _get_win_profile_paths()
+        if wp and remove_windows_wsl_handoff(wp):
+            print(f"  {GRN}✓{RST} Removed PowerShell/CMD WSL handoff & Start Menu shortcut")
+        env_un["HYPERION_HANDOFF_CLEANED"] = "1"
     for candidate in (
         CONF_DIR / "uninstall.sh",
         (Path(json.loads(META_FILE.read_text(encoding="utf-8")).get("repo_dir", "")) / "uninstall.sh")
@@ -2312,7 +2667,7 @@ def cmd_uninstall(args):
         else Path(""),
     ):
         if candidate.is_file():
-            return subprocess.run(["bash", str(candidate)] + args).returncode
+            return subprocess.run(["bash", str(candidate)] + args, env=env_un).returncode
     print(f"{RED}[ERROR]{RST} uninstall.sh not found. Run ./uninstall.sh from the Hyperion repository.")
     return 1
 
@@ -2458,6 +2813,8 @@ def cmd_stealth(args):
                         print(f"{GRN}[OK]{RST} Removed Hyperion wallpaper from Windows Terminal (PowerShell & all WSL profiles clean).")
                 except Exception:
                     pass
+            if wp and remove_windows_wsl_handoff(wp):
+                print(f"{GRN}[OK]{RST} Removed Start Menu 'Hyperion WSL' shortcut & PowerShell/CMD handoff.")
         print(f"{GRN}[OK]{RST} Stealth mode enabled & active vaults locked.")
         print(f"  {DIM}New terminals open as a vanilla shell with zero Hyperion trace.{RST}")
         print(f"  {DIM}Enter Hyperion anytime with:{RST} {BLU}hyperion login{RST}")
@@ -2494,6 +2851,8 @@ def cmd_stealth(args):
                         print(f"{GRN}[OK]{RST} Restored Hyperion wallpaper across WSL Windows Terminal profiles.")
                 except Exception:
                     pass
+            if wp and _install_windows_wsl_handoff(wp, CONF_DIR / "backups" / datetime.datetime.now().strftime("%Y%m%d-%H%M%S")):
+                print(f"{GRN}[OK]{RST} Restored PowerShell/CMD 'wsl' handoff & Start Menu 'Hyperion WSL' shortcut.")
         meta = json.loads(META_FILE.read_text(encoding="utf-8")) if META_FILE.exists() else {}
         rdir = Path(meta.get("repo_dir", "")) if meta.get("repo_dir") else None
         if rdir and _sync_global_system_hooks_from_repo(rdir, is_wsl()):
@@ -2666,6 +3025,8 @@ def _cmd_stealth_isolate():
                 print(f"  {GRN}✓{RST} Cleaned Hyperion wallpaper from Windows Terminal (PowerShell & all WSL profiles clean)")
             except Exception as exc:
                 print(f"  {AMB}!{RST} Could not update Windows Terminal settings.json: {exc}")
+        if wp and remove_windows_wsl_handoff(wp):
+            print(f"  {GRN}✓{RST} Removed Start Menu 'Hyperion WSL' shortcut & PowerShell/CMD handoff (zero Windows traces)")
 
     # 4. Stage a private copy of Hyperion repo inside operator's home (avoids 0750 Permission denied across /home users)
     op_repo = f"/home/{op_user}/.local/share/hyperion-src"

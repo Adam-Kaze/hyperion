@@ -38,7 +38,19 @@ if [ "$YES" -eq 0 ] && [ -t 0 ]; then
     esac
 fi
 
-# 1. Lock any mounted project vaults & remove installed binaries
+# 1. Lock any mounted project vaults, clean Windows WSL handoff if invoked directly & remove binaries
+if [ -n "${WSL_DISTRO_NAME:-}" ] && [ "${HYPERION_HANDOFF_CLEANED:-0}" != "1" ] && [ -x "$LOCAL_BIN/hyperion" ] && command -v python3 >/dev/null 2>&1; then
+    python3 - "$LOCAL_BIN/hyperion" << 'PYEOF' >/dev/null 2>&1 || true
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("_hyp_un", sys.argv[1])
+spec = importlib.util.spec_from_loader("_hyp_un", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+wp = mod._get_win_profile_paths()
+if wp:
+    mod.remove_windows_wsl_handoff(wp)
+PYEOF
+fi
 if [ -x "$LOCAL_BIN/hyperion-vault" ]; then
     "$LOCAL_BIN/hyperion-vault" lock-all --lazy --quiet || true
     "$LOCAL_BIN/hyperion-vault" core-lock >/dev/null 2>&1 || true

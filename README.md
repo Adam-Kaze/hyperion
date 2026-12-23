@@ -86,7 +86,8 @@ The interactive TrueColor TUI installer provisions everything in a single pass:
 
 - Detects **WSL 3** (primary default, including `wslc`), **WSL 2**, **WSL 1**, or **native Linux** and installs required packages (`tmux`, `starship`, `python3`, `curl`) plus optional CLI tools (`lsd`, `bat`, `tree`, clipboard utilities) with live Braille spinners and silent logs.
 - Downloads and installs **JetBrainsMonoNL Nerd Font Mono** with live progress (Windows user fonts on WSL, or `~/.local/share/fonts` on native Linux).
-- On **WSL 3 / 2 / 1**, backs up and safely merges the **Hyperion Carbon** color scheme, font, and wallpaper (`assets/Hyperion-BG.jpg`) into Windows Terminal `settings.json`. On **native Linux**, exports themes for Kitty, Alacritty, and Ghostty under `~/.config/hyperion/themes/`.
+- On **WSL 3 / 2 / 1 (Stealth OFF)**, backs up and safely merges the **Hyperion Carbon** color scheme, font, and wallpaper (`assets/Hyperion-BG.jpg`) across all WSL profiles (including a static `"WSL"` profile for raw `wsl.exe` launches, keeping PowerShell/CMD/Git Bash spotless), creates a Start Menu **`Hyperion WSL`** shortcut (`wt.exe -p "<active_distro>"`), and optionally wires an interactive `wsl` tab-handoff wrapper in PowerShell `$PROFILE` and CMD `doskey` *(non-interactive `-u`/`-e`/`--exec`/`-l`/`--shutdown` and piped calls pass directly through to `System32\wsl.exe`; automatically removed on `hyperion stealth on` or `uninstall`)*. On **native Linux**, exports selective themes for Kitty, Alacritty, Ghostty, Konsole, WezTerm, and Foot under `~/.config/hyperion/themes/`.
+  > *Note on Windows Terminal delegated tabs:* Windows Terminal cannot dynamically swap `backgroundImage` inside an already-open PowerShell or CMD tab without spawning a new `wt.exe` tab — the PowerShell/CMD handoff wrapper solves this transparently for interactive `wsl` / `wsl -d <distro>`, while raw `wsl.exe` launches fall back to the styled static `"WSL"` profile.
 - Backs up existing `~/.bashrc` and `~/.config/starship.toml` under `~/.config/hyperion/backups/` and installs a delimited hook block.
 
 ### Installer Flags
@@ -97,6 +98,7 @@ The interactive TrueColor TUI installer provisions everything in a single pass:
 ./install.sh --user Kyle          # Pre-set operator name
 ./install.sh --target wsl3        # Override platform detection (auto|wsl3|wsl2|wsl1|linux)
 ./install.sh --shell fish         # Override active shell adapter (auto|bash|zsh|fish)
+./install.sh --no-handoff         # Skip Windows Start Menu & PowerShell/CMD wsl tab handoff
 ./install.sh --uninstall          # Cleanly remove Hyperion and restore shell backups
 ```
 
