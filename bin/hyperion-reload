@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 if [ -x "$HOME/.local/bin/hyperion" ]; then
     exec "$HOME/.local/bin/hyperion" reload "$@"
+elif [ -x "/usr/local/bin/hyperion" ]; then
+    exec "/usr/local/bin/hyperion" reload "$@"
 fi
 
 if [ -z "${TMUX:-}" ]; then
@@ -8,8 +10,10 @@ if [ -z "${TMUX:-}" ]; then
     exit 1
 fi
 
+TOP_BIN="$HOME/.local/bin/hyperion-top.py"
+[ -x "$TOP_BIN" ] || TOP_BIN="/usr/local/bin/hyperion-top.py"
 HUD_PANE=$(tmux list-panes -F '#{pane_id} #{@is_hud}' | awk '$2=="1"{print $1; exit}')
 if [ -n "$HUD_PANE" ]; then
     tmux respawn-pane -k -t "$HUD_PANE" \
-        'bash -c '\''unset HYPERION_USER HYPERION_HOST HYPERION_DEVICE HYPERION_TITLE HYPERION_SUBTITLE HYPERION_LAB_NAME HYPERION_NET_PROBE; set -a; [ -f "$HOME/.config/hyperion/hyperion.env" ] && source "$HOME/.config/hyperion/hyperion.env"; set +a; exec python3 "$HOME/.local/bin/hyperion-top.py"'\'''
+        "sh -c 'unset HYPERION_USER HYPERION_HOST HYPERION_DEVICE HYPERION_TITLE HYPERION_SUBTITLE HYPERION_LAB_NAME HYPERION_NET_PROBE; set -a; [ -f \"\$HOME/.config/hyperion/hyperion.env\" ] && . \"\$HOME/.config/hyperion/hyperion.env\" || { [ -f /etc/hyperion/hyperion.env ] && . /etc/hyperion/hyperion.env; }; set +a; exec python3 \"$TOP_BIN\"'"
 fi

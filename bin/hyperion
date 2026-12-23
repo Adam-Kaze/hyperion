@@ -24,6 +24,11 @@ from pathlib import Path
 DEFAULT_VERSION = "1.1.0"
 DEFAULT_REPO = "Adam-Kaze/hyperion"
 WT_WSL_NAMESPACE = uuid.UUID("2bde4a90-d05f-401c-9492-e40884ead1d8")
+STEALTH_PROFILE_GUID = "{f7a1c0de-4859-5045-5249-4f4e53544c54}"
+NON_WSL_PROFILE_KEYWORDS = (
+    "powershell", "pwsh", "command prompt", "cmd", "azure", "cloud shell",
+    "developer command", "developer powershell", "git bash", "mingw", "msys", "cygwin", "anaconda",
+)
 HOOK_START = "# >>> hyperion initialize >>>"
 HOOK_END = "# <<< hyperion initialize <<<"
 HOME = Path.home()
@@ -586,25 +591,77 @@ def render_box(title, rows, title_color=GRN, min_inner=64):
     return "\n".join(lines)
 
 
+def _is_non_wsl_profile(prof):
+    if not isinstance(prof, dict):
+        return True
+    pname = str(prof.get("name", "")).strip().lower()
+    src = str(prof.get("source", "")).strip().lower()
+    if "azure" in src or "powershell" in src or "visual studio" in src:
+        return True
+    return any(kw in pname for kw in NON_WSL_PROFILE_KEYWORDS)
+
+
+def _is_wsl_wt_profile(prof):
+    if not isinstance(prof, dict) or _is_non_wsl_profile(prof):
+        return False
+    if str(prof.get("guid", "")).strip().lower() == STEALTH_PROFILE_GUID.lower():
+        return False
+    src = str(prof.get("source", "")).strip().lower()
+    pname = str(prof.get("name", "")).strip().lower()
+    cmd = str(prof.get("commandline", "")).strip().lower()
+    if "wsl" in src or "canonical" in src:
+        return True
+    if pname == "wsl" or "wsl" in pname or any(d in pname for d in ("ubuntu", "debian", "kali", "arch", "cachyos", "fedora", "opensuse", "alpine")):
+        return True
+    if re.search(r"(?:^|[\\/\"'\s])wsl(?:\.exe)?(?:\s|$|\"|')", cmd):
+        return True
+    return False
+
+
+def _backup_wt_settings(settings_path, backup_dir):
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(settings_path, backup_dir / "windows-terminal.settings.json")
+    orig_bak = settings_path.with_name("settings.json.hyperion-orig")
+    if not orig_bak.exists():
+        shutil.copy2(settings_path, orig_bak)
+    shutil.copy2(settings_path, settings_path.with_name(f"settings.json.hyperion-bak-{ts}"))
+    old_baks = sorted(settings_path.parent.glob("settings.json.hyperion-bak-*"))
+    for stale in old_baks[:-5]:
+        stale.unlink(missing_ok=True)
+
+
+def _backup_wallpaper_if_exists(dst_path, backup_dir):
+    try:
+        p = Path(dst_path)
+        if p.is_file():
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, backup_dir / p.name)
+    except Exception:
+        pass
+
+
 def update_wt_background(settings_path, backup_dir, bg_win_path=None, opacity=None, disable=False):
     raw_text = settings_path.read_text(encoding="utf-8-sig")
     current = json.loads(strip_jsonc(raw_text))
 
-    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(settings_path, backup_dir / "windows-terminal.settings.json")
-    shutil.copy2(settings_path, settings_path.with_name(f"settings.json.hyperion-bak-{ts}"))
+    _backup_wt_settings(settings_path, backup_dir)
 
     profiles = current.setdefault("profiles", {})
     defaults = profiles.setdefault("defaults", {})
+    plist = profiles.setdefault("list", [])
     in_stealth_session = os.environ.get("HYPERION_AUTH_SESSION") == "1"
 
+    targets = []
     if in_stealth_session:
-        # Active authenticated stealth session (e.g. `wsl -u kaze corax` inside PowerShell):
-        # update defaults live for this session; hyperion-gate strips it back on exit.
-        target = defaults
+        # Prefer dedicated hidden stealth profile if active (0% leak to PowerShell/CMD tabs)
+        stealth_prof = next(
+            (p for p in plist if isinstance(p, dict) and str(p.get("guid", "")).lower() == STEALTH_PROFILE_GUID.lower()),
+            None,
+        )
+        targets = [stealth_prof] if stealth_prof is not None else [defaults]
     else:
-        # Normal non-stealth mode: never leak Hyperion wallpaper onto Windows PowerShell / CMD
+        # Normal non-stealth mode: clean any leaked Hyperion wallpaper from defaults (keep PowerShell/CMD/Git Bash spotless)
         if isinstance(defaults, dict) and "hyperion" in str(defaults.get("backgroundImage", "")).lower():
             defaults.pop("backgroundImage", None)
             defaults.pop("backgroundImageOpacity", None)
@@ -612,66 +669,88 @@ def update_wt_background(settings_path, backup_dir, bg_win_path=None, opacity=No
             defaults.pop("backgroundImageStretchMode", None)
         if isinstance(defaults, dict) and defaults.get("colorScheme") == "Hyperion Carbon":
             defaults.pop("colorScheme", None)
-        target = _find_wsl_wt_profile(current, create_if_missing=True)
-        if target is None:
-            target = defaults
+        active_prof = _find_wsl_wt_profile(current, create_if_missing=True)
+        targets = [p for p in plist if _is_wsl_wt_profile(p)]
+        if active_prof is not None and active_prof not in targets:
+            targets.append(active_prof)
+        if not targets:
+            targets = [defaults]
+        # Auto-update stale WSL defaultProfile (e.g. Ubuntu-24.04 -> Ubuntu-26.04)
+        if active_prof is not None and active_prof.get("guid"):
+            cur_def = str(current.get("defaultProfile", "")).strip().lower()
+            cur_def_is_wsl = any(
+                isinstance(p, dict) and str(p.get("guid", "")).strip().lower() == cur_def and _is_wsl_wt_profile(p)
+                for p in plist
+            )
+            if cur_def_is_wsl and cur_def != active_prof["guid"].lower():
+                current["defaultProfile"] = active_prof["guid"]
 
-    if disable:
-        target.pop("backgroundImage", None)
-        if isinstance(defaults, dict):
-            defaults.pop("backgroundImage", None)
-    elif bg_win_path is not None:
-        target["backgroundImage"] = bg_win_path
-        target.setdefault("backgroundImageAlignment", "center")
-        target.setdefault("backgroundImageStretchMode", "uniformToFill")
-        target.setdefault("backgroundImageOpacity", 0.28)
+    for target in targets:
+        if disable:
+            target.pop("backgroundImage", None)
+        elif bg_win_path is not None:
+            target["backgroundImage"] = bg_win_path
+            target.setdefault("backgroundImageAlignment", "center")
+            target.setdefault("backgroundImageStretchMode", "uniformToFill")
+            target.setdefault("backgroundImageOpacity", 0.28)
+        if opacity is not None:
+            target["backgroundImageOpacity"] = opacity
 
-    if opacity is not None:
-        target["backgroundImageOpacity"] = opacity
+    if disable and not in_stealth_session and isinstance(defaults, dict) and "hyperion" in str(defaults.get("backgroundImage", "")).lower():
+        defaults.pop("backgroundImage", None)
 
     tmp_path = settings_path.with_name("settings.json.hyperion.tmp")
     with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
         json.dump(current, f, indent=4)
         f.write("\n")
     os.replace(tmp_path, settings_path)
-    return target.get("backgroundImage"), target.get("backgroundImageOpacity")
+    primary = targets[0]
+    return primary.get("backgroundImage"), primary.get("backgroundImageOpacity")
 
 
 def strip_wt_background(settings_path, backup_dir):
-    """Remove Hyperion wallpaper & theme from PowerShell defaults and default WSL profile for true stealth."""
+    """Remove Hyperion wallpaper, theme & temporary stealth profile from WT settings.json cleanly."""
     raw_text = settings_path.read_text(encoding="utf-8-sig")
     current = json.loads(strip_jsonc(raw_text))
 
-    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(settings_path, backup_dir / "windows-terminal.settings.json")
-    shutil.copy2(settings_path, settings_path.with_name(f"settings.json.hyperion-bak-{ts}"))
+    _backup_wt_settings(settings_path, backup_dir)
 
     profiles = current.get("profiles", {})
+    plist = profiles.get("list", []) if isinstance(profiles, dict) else []
+    changed = False
+
+    # Remove any temporary hidden stealth profile
+    before_len = len(plist)
+    plist[:] = [
+        p for p in plist
+        if not (isinstance(p, dict) and str(p.get("guid", "")).strip().lower() == STEALTH_PROFILE_GUID.lower())
+    ]
+    if len(plist) != before_len:
+        changed = True
+
     targets = []
     if isinstance(profiles.get("defaults"), dict):
         targets.append(profiles["defaults"])
-    # Clean ALL WSL/Linux profiles carrying Hyperion wallpaper or Hyperion Carbon (safe across multi-distro setups)
-    plist = profiles.get("list", []) if isinstance(profiles, dict) else []
+    # Clean ALL WSL profiles + any profile carrying Hyperion wallpaper or Hyperion Carbon (never touch custom PowerShell/CMD art)
     for prof in plist:
         if not isinstance(prof, dict):
             continue
-        src = str(prof.get("source", "")).lower()
         bg = str(prof.get("backgroundImage", "")).lower()
-        is_wsl_prof = "wsl" in src or "canonical" in src
         has_hyperion = "hyperion" in bg or prof.get("colorScheme") == "Hyperion Carbon"
-        if is_wsl_prof or has_hyperion:
+        if _is_wsl_wt_profile(prof) or has_hyperion:
             targets.append(prof)
     wsl_prof = _find_wsl_wt_profile(current)
     if isinstance(wsl_prof, dict) and wsl_prof not in targets:
         targets.append(wsl_prof)
 
-    changed = False
     for tgt in targets:
-        for k in ("backgroundImage", "backgroundImageOpacity", "backgroundImageAlignment", "backgroundImageStretchMode"):
-            if k in tgt:
-                tgt.pop(k, None)
-                changed = True
+        bg_val = str(tgt.get("backgroundImage", "")).lower()
+        is_defaults = tgt is profiles.get("defaults")
+        if is_defaults or _is_wsl_wt_profile(tgt) or "hyperion" in bg_val:
+            for k in ("backgroundImage", "backgroundImageOpacity", "backgroundImageAlignment", "backgroundImageStretchMode"):
+                if k in tgt:
+                    tgt.pop(k, None)
+                    changed = True
         if tgt.get("colorScheme") == "Hyperion Carbon":
             tgt.pop("colorScheme", None)
             changed = True
@@ -984,6 +1063,7 @@ def cmd_bg(args):
             dst_win = win_paths["user_win"].rstrip("\\") + "\\Pictures\\Wallpaper\\Hyperion-BG.jpg"
             dst_wsl.parent.mkdir(parents=True, exist_ok=True)
             if default_img.resolve() != dst_wsl.resolve():
+                _backup_wallpaper_if_exists(dst_wsl, backup_dir)
                 shutil.copy2(default_img, dst_wsl)
             if not wt_settings:
                 print(f"{AMB}[hyperion]{RST} Restored {dst_wsl}, but Windows Terminal settings.json was not found.")
@@ -1026,6 +1106,7 @@ def cmd_bg(args):
         dst_wsl = wall_dir / fname
         dst_win = win_paths["user_win"].rstrip("\\") + f"\\Pictures\\Wallpaper\\{fname}"
         if src_img.resolve() != dst_wsl.resolve():
+            _backup_wallpaper_if_exists(dst_wsl, backup_dir)
             shutil.copy2(src_img, dst_wsl)
         if not wt_settings:
             print(f"{AMB}[hyperion]{RST} Copied image to {dst_wsl}, but Windows Terminal settings.json was not found.")
@@ -1351,38 +1432,84 @@ def _sync_linux_themes_from_update():
     return added
 
 
-def cmd_doctor():
+def _detect_env_drifts(meta, os_info, wsl_distro, platform_id, active_shell, pkg_mgr):
+    drifts = []
+    old_distro = meta.get("distro_name", "")
+    old_shell = meta.get("shell", "")
+    old_plat = meta.get("platform", "")
+    old_wsl_d = meta.get("wsl_distro", "")
+    old_pkg = meta.get("pkg_manager", "")
+    if old_distro and old_distro != os_info["pretty"]:
+        drifts.append(("Distro changed", f"{old_distro} -> {os_info['pretty']}"))
+    if old_wsl_d and wsl_distro and old_wsl_d != wsl_distro:
+        drifts.append(("WSL distro", f"{old_wsl_d} -> {wsl_distro}"))
+    if old_plat and old_plat != platform_id:
+        drifts.append(("Platform", f"{old_plat} -> {platform_id}"))
+    if old_shell and old_shell != active_shell:
+        drifts.append(("Shell changed", f"{old_shell} -> {active_shell}"))
+    if old_pkg and pkg_mgr and old_pkg != pkg_mgr:
+        drifts.append(("Pkg manager", f"{old_pkg} -> {pkg_mgr}"))
+    return drifts
+
+
+def cmd_doctor(args=None):
+    args = args or []
+    if any(a in ("-h", "--help", "help") for a in args):
+        print(
+            "Usage:\n"
+            "  hyperion doctor                 Run read-only environment, font, clipboard & Ollama diagnostics\n"
+            "  hyperion doctor --fix [flags]   Re-scan distro/shell/terminal & self-repair local configs\n"
+            "                                  (alias: hyperion repair [--check | --fix-deps | --full])"
+        )
+        return 0
+    if any(a in ("--fix", "--repair", "fix", "repair") for a in args):
+        return cmd_repair([a for a in args if a not in ("--fix", "--repair", "fix", "repair")])
+
     wsl_info = detect_wsl_info()
     wsl_env = wsl_info["is_wsl"]
     os_info = detect_os_info()
     active_shell = detect_active_shell()
     display_srv = detect_display_server(wsl_env)
     pkg_mgr = detect_pkg_manager()
+    wsl_distro = os.environ.get("WSL_DISTRO_NAME", "").strip()
+    platform_id = f"wsl{wsl_info['major']}" if wsl_env else "linux"
     env_map = parse_env_file(ENV_FILE)
     cols, rows = shutil.get_terminal_size((80, 24))
+    meta = {}
+    if META_FILE.exists():
+        try:
+            meta = json.loads(META_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
 
-    print(f"\n{WHT}HYPERION DOCTOR{RST} {DIM}v{VERSION}{RST}")
+    print(f"\n{WHT}HYPERION DOCTOR{RST} {DIM}v{VERSION} (read-only diagnostics){RST}")
     print(f"{BDR}{'─' * 62}{RST}")
 
     issues = 0
+    warnings_cnt = 0
 
     def report(level, name, detail):
-        nonlocal issues
+        nonlocal issues, warnings_cnt
         if level == "ok":
             icon = f"{GRN}✓{RST}"
         elif level == "warn":
             icon = f"{AMB}!{RST}"
+            warnings_cnt += 1
         else:
             icon = f"{RED}✗{RST}"
             issues += 1
         print(f"  {icon} {SLV}{name:<22}{RST} {DIM}{detail}{RST}")
 
-    # 0. OS, Platform, Shell & Package Manager
+    # 0. OS, Platform, Shell, Package Manager & Environment Drift
     plat_detail = f"{os_info['pretty']} · {wsl_info['label']}"
     if wsl_env and wsl_info["major"] == 3:
         plat_detail += " · primary"
     report("ok", "OS & Platform", plat_detail)
     report("ok", "Shell & PkgMgr", f"{active_shell} · {pkg_mgr or ('immutable' if is_immutable_os() else 'manual')} · {display_srv}")
+    drifts = _detect_env_drifts(meta, os_info, wsl_distro, platform_id, active_shell, pkg_mgr)
+    if drifts:
+        drift_summary = "; ".join(f"{lbl}: {chg}" for lbl, chg in drifts)
+        report("warn", "Env Drift", f"{drift_summary} (run: hyperion doctor --fix)")
     if wsl_env and wsl_info["major"] >= 3:
         report("ok" if wsl_info["has_wslc"] else "warn", "WSL 3 Containers", "wslc available" if wsl_info["has_wslc"] else "wslc.exe not on PATH")
 
@@ -1410,7 +1537,7 @@ def cmd_doctor():
         if clip and wrapper_ok:
             report("ok", f"Clipboard (WSL {wsl_info['major']})", f"{wrapper} (UTF-16) -> {clip}")
         elif clip:
-            report("warn", f"Clipboard (WSL {wsl_info['major']})", f"{clip} (tmux-clip missing; run: hyperion update)")
+            report("warn", f"Clipboard (WSL {wsl_info['major']})", f"{clip} (tmux-clip missing; run: hyperion doctor --fix)")
         else:
             report("warn", f"Clipboard (WSL {wsl_info['major']})", "clip.exe unavailable")
     else:
@@ -1436,9 +1563,9 @@ def cmd_doctor():
 
     # 6. Shell hook & isolated configs
     hook_ok, rc_path, _ = _shell_hook_status(active_shell)
-    report("ok" if hook_ok else "err", f"Shell hook ({rc_path.name})", "wired" if hook_ok else "missing — run: hyperion update")
+    report("ok" if hook_ok else "err", f"Shell hook ({rc_path.name})", "wired" if hook_ok else "missing — run: hyperion doctor --fix")
     star_iso = CONF_DIR / "starship.toml"
-    report("ok" if star_iso.is_file() else "warn", "Starship (isolated)", str(star_iso) if star_iso.is_file() else "missing — run: hyperion update")
+    report("ok" if star_iso.is_file() else "warn", "Starship (isolated)", str(star_iso) if star_iso.is_file() else "missing — run: hyperion doctor --fix")
     report("ok" if ENV_FILE.exists() else "warn", "hyperion.env", str(ENV_FILE) if ENV_FILE.exists() else "missing")
 
     # 7. Ollama
@@ -1496,10 +1623,13 @@ def cmd_doctor():
         report("ok", "Version", f"v{VERSION} (off-grid mode)")
 
     print(f"{BDR}{'─' * 62}{RST}")
-    if issues == 0:
+    if issues == 0 and not drifts:
         print(f"  {GRN}All critical checks passed.{RST}\n")
         return 0
-    print(f"  {RED}{issues} critical issue(s) found.{RST} {DIM}Run 'hyperion update' to auto-repair.{RST}\n")
+    if issues == 0 and drifts:
+        print(f"  {AMB}Environment drift detected.{RST} {DIM}Run 'hyperion doctor --fix' (or 'hyperion repair') to reconfigure.{RST}\n")
+        return 0
+    print(f"  {RED}{issues} critical issue(s) found.{RST} {DIM}Run 'hyperion doctor --fix' (or 'hyperion repair') to auto-repair.{RST}\n")
     return 1
 
 
@@ -1673,29 +1803,26 @@ def _load_update_state(max_age_sec=900):
     return None
 
 
-def cmd_update(args):
-    """apt-style update: re-scan distro/env, self-repair local config/runtime, and check GitHub without upgrading."""
+def cmd_repair(args):
+    """Self-repairing environment sync (alias: hyperion doctor --fix). Local & zero-network."""
     if any(a in ("-h", "--help", "help") for a in args):
         print(
-            "Usage: hyperion update [--offline] [--check] [--fix-deps] [--full]\n"
-            "  Re-scans your OS/distro, shell, dependencies & terminal config, self-repairs any drift\n"
-            "  (e.g. Ubuntu 24.04 -> 26.04, Ubuntu -> Kali/CachyOS, bash -> fish/zsh), and checks\n"
-            "  GitHub for newer releases without modifying remote code.\n\n"
-            "  --offline   Skip GitHub upstream check (run local scan & self-repair only)\n"
-            "  --check     Read-only audit (report drift & updates without applying repairs)\n"
+            "Usage: hyperion doctor --fix [--check] [--fix-deps] [--full]\n"
+            "       hyperion repair       [--check] [--fix-deps] [--full]\n\n"
+            "  Re-scans your live OS/distro, shell, dependencies & terminal config, and\n"
+            "  automatically self-repairs any drift (e.g. Ubuntu 24.04 -> 26.04,\n"
+            "  Ubuntu -> Kali/CachyOS, bash -> fish/zsh, broken permissions/hooks).\n\n"
+            "  --check     Dry-run audit (preview what would be repaired without editing files)\n"
             "  --fix-deps  Install missing required OS dependencies via your distro package manager\n"
-            "  --full      Force re-sync of terminal theme/profile for the active distro\n\n"
-            "  To install detected repository updates, run: hyperion upgrade [-y]"
+            "  --full      Force re-sync of terminal theme/profile for the active distro"
         )
         return 0
 
-    offline = "--offline" in args or "--no-pull" in args
     check_only = "--check" in args or "-c" in args
     fix_deps = "--fix-deps" in args
     full_mode = "--full" in args
 
     env_map = parse_env_file(ENV_FILE)
-    repo_slug = get_repo_slug(env_map)
     stealth_on = env_map.get("HYPERION_STEALTH", "0") == "1"
 
     meta = {}
@@ -1706,7 +1833,6 @@ def cmd_update(args):
             meta = {}
     repo_dir = Path(meta.get("repo_dir", "")) if meta.get("repo_dir") else None
     has_local_repo = bool(repo_dir and (repo_dir / "install.sh").is_file())
-    has_git_repo = bool(has_local_repo and (repo_dir / ".git").exists())
 
     # ── Phase 1: Live Environment & Distro Re-Scan ───────────────────────────
     wsl_info = detect_wsl_info()
@@ -1719,27 +1845,11 @@ def cmd_update(args):
     platform_id = f"wsl{wsl_info['major']}" if wsl_env else "linux"
     live_device = socket.gethostname().strip().upper() or "WORKSTATION"
 
-    print(f"\n{WHT}HYPERION UPDATE{RST}  {DIM}v{VERSION} · environment sync & upstream check{RST}")
+    print(f"\n{WHT}HYPERION REPAIR{RST}  {DIM}v{VERSION} · local environment sync & self-repair{RST}")
     print(f"{BDR}{'─' * 66}{RST}")
     print(f"  {DIM}Environment  :{RST} {SLV}{os_info['pretty']}{RST} {DIM}({wsl_info['label']} · {active_shell} · {pkg_mgr or ('immutable' if is_immutable_os() else 'manual')}){RST}")
 
-    drifts = []
-    old_distro = meta.get("distro_name", "")
-    old_shell = meta.get("shell", "")
-    old_plat = meta.get("platform", "")
-    old_wsl_d = meta.get("wsl_distro", "")
-    old_pkg = meta.get("pkg_manager", "")
-    if old_distro and old_distro != os_info["pretty"]:
-        drifts.append(("Distro changed", f"{old_distro} -> {os_info['pretty']}"))
-    if old_wsl_d and wsl_distro and old_wsl_d != wsl_distro:
-        drifts.append(("WSL distro", f"{old_wsl_d} -> {wsl_distro}"))
-    if old_plat and old_plat != platform_id:
-        drifts.append(("Platform", f"{old_plat} -> {platform_id}"))
-    if old_shell and old_shell != active_shell:
-        drifts.append(("Shell changed", f"{old_shell} -> {active_shell}"))
-    if old_pkg and pkg_mgr and old_pkg != pkg_mgr:
-        drifts.append(("Pkg manager", f"{old_pkg} -> {pkg_mgr}"))
-
+    drifts = _detect_env_drifts(meta, os_info, wsl_distro, platform_id, active_shell, pkg_mgr)
     if drifts:
         print(f"\n  {AMB}Environment Drift Detected:{RST}")
         for label, change in drifts:
@@ -1771,9 +1881,8 @@ def cmd_update(args):
                     os.chmod(dst, 0o755)
                 repairs.append(f"Restored missing binary {bname}")
             else:
-                warnings.append(f"Missing binary {dst} (run: hyperion upgrade --force)")
+                warnings.append(f"Missing binary {dst} (run: hyperion upgrade --force -y)")
             continue
-        # Fix executable permission or stray CRLF on scripts
         raw_bytes = dst.read_bytes()
         needs_lf = b"\r\n" in raw_bytes
         needs_exec = not os.access(dst, os.X_OK)
@@ -1804,7 +1913,7 @@ def cmd_update(args):
                 shutil.copy2(HOME / ".config/starship.toml", star_iso)
             repairs.append("Migrated legacy starship.toml to isolated ~/.config/hyperion/starship.toml")
         else:
-            warnings.append("Missing ~/.config/hyperion/starship.toml (run: hyperion upgrade --force)")
+            warnings.append("Missing ~/.config/hyperion/starship.toml (run: hyperion upgrade --force -y)")
 
     # 2c. Ensure hws.sh exists
     if not (CONF_DIR / "hws.sh").is_file():
@@ -1831,7 +1940,7 @@ def cmd_update(args):
                 shutil.copy2(src_adp, adapter_path)
             repairs.append(f"Installed {active_shell} adapter ({adapter_path.name})")
         else:
-            warnings.append(f"Missing {active_shell} adapter ({adapter_path}); run: hyperion upgrade --force")
+            warnings.append(f"Missing {active_shell} adapter ({adapter_path}); run: hyperion upgrade --force -y")
 
     if not hook_ok and (adapter_path.is_file() or (has_local_repo and (repo_dir / src_adapter_map[active_shell]).is_file())):
         if not check_only:
@@ -1852,7 +1961,7 @@ def cmd_update(args):
                 patch_shell_rc(rc_path, '[ -f "$HOME/.config/hyperion/bashrc.sh" ] && source "$HOME/.config/hyperion/bashrc.sh"')
         repairs.append(f"Wired {active_shell} startup hook ({rc_path.name})")
 
-    # 2e. Platform & Terminal Visual Reconfiguration (handles Ubuntu 24.04->26.04, Ubuntu->Kali/CachyOS!)
+    # 2e. Platform & Terminal Visual Reconfiguration (Ubuntu 24.04->26.04, Ubuntu->Kali/CachyOS)
     if wsl_env:
         if not stealth_on:
             wp = _get_win_profile_paths()
@@ -1867,7 +1976,6 @@ def cmd_update(args):
                     ) or (matched.get("colorScheme") != "Hyperion Carbon")
                     if needs_wt_reconfig:
                         if not check_only:
-                            # Ensure wallpaper & scheme are wired to the CURRENT active WSL distro GUID
                             bg_win = env_map.get("HYPERION_BG_IMAGE", "").strip()
                             if not bg_disabled and (not bg_win or not re.match(r"^[A-Za-z]:[\\/]", bg_win)):
                                 default_img = _find_default_wallpaper(wp)
@@ -1885,7 +1993,6 @@ def cmd_update(args):
                                 update_wt_background(wt_s, backup_dir, disable=True)
                             elif bg_win:
                                 update_wt_background(wt_s, backup_dir, bg_win_path=bg_win, opacity=eff_op)
-                            # Also ensure Hyperion Carbon scheme is bound to the matched/upserted profile
                             cur_wt2 = json.loads(strip_jsonc(wt_s.read_text(encoding="utf-8-sig")))
                             prof2 = _find_wsl_wt_profile(cur_wt2, create_if_missing=True)
                             if prof2 is not None:
@@ -1918,7 +2025,7 @@ def cmd_update(args):
             if res.returncode != 0:
                 py_errors.append(py_name)
     if py_errors:
-        warnings.append(f"Python syntax check failed on {', '.join(py_errors)} (run: hyperion upgrade --force)")
+        warnings.append(f"Python syntax check failed on {', '.join(py_errors)} (run: hyperion upgrade --force -y)")
 
     # 2g. Dependency audit for the CURRENT distro
     req_missing, opt_missing = _collect_live_deps(wsl_env, display_srv, pkg_mgr)
@@ -1949,7 +2056,7 @@ def cmd_update(args):
             "shell": active_shell,
             "pkg_manager": pkg_mgr or "",
             "device_name": live_device,
-            "last_update_check": datetime.datetime.now().isoformat(),
+            "last_repair_at": datetime.datetime.now().isoformat(),
         })
         try:
             CONF_DIR.mkdir(parents=True, exist_ok=True)
@@ -1961,30 +2068,69 @@ def cmd_update(args):
 
     print(f"\n  {WHT}Local Integrity & Self-Repair:{RST}")
     if repairs:
-        prefix = "Would repair:" if check_only else "Repaired:"
+        prefix = "Would repair: " if check_only else ""
         for item in repairs:
-            print(f"    {GRN}✓{RST} {SLV}{prefix if check_only else ''}{' ' if check_only else ''}{item}{RST}")
+            print(f"    {GRN}✓{RST} {SLV}{prefix}{item}{RST}")
     else:
         print(f"    {GRN}✓{RST} {SLV}All local binaries, shell hooks, Starship isolation & Python checks healthy{RST}")
     for w in warnings:
         print(f"    {AMB}!{RST} {DIM}{w}{RST}")
+    print(f"{BDR}{'─' * 66}{RST}\n")
+    return 0
 
-    # ── Phase 3: Upstream Repository Check (Fetch ONLY — never installs!) ────
-    print(f"\n  {WHT}Upstream Repository:{RST} {DIM}github.com/{repo_slug}{RST}")
+
+def cmd_update(args):
+    """Pure apt-style update: fetch & check GitHub upstream release/commits without modifying local files."""
+    if any(a in ("-h", "--help", "help") for a in args):
+        print(
+            "Usage: hyperion update\n"
+            "  Fetches latest release & commit metadata from GitHub (read-only, like 'apt update').\n"
+            "  Does NOT modify installed files — run 'hyperion upgrade [-y]' to install updates.\n"
+            "  For local distro/shell drift & self-repair, run: hyperion doctor --fix"
+        )
+        return 0
+
+    env_map = parse_env_file(ENV_FILE)
+    repo_slug = get_repo_slug(env_map)
+    meta = {}
+    if META_FILE.exists():
+        try:
+            meta = json.loads(META_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+    repo_dir = Path(meta.get("repo_dir", "")) if meta.get("repo_dir") else None
+    has_git_repo = bool(repo_dir and (repo_dir / ".git").exists() and (repo_dir / "install.sh").is_file())
+
+    print(f"\n{WHT}HYPERION UPDATE{RST}  {DIM}v{VERSION} · github.com/{repo_slug}{RST}")
+    print(f"{BDR}{'─' * 66}{RST}")
+
+    # Non-mutating local drift hint (keeps update 100% read-only on local configs)
+    wsl_info = detect_wsl_info()
+    os_info = detect_os_info()
+    active_shell = detect_active_shell()
+    pkg_mgr = detect_pkg_manager()
+    wsl_distro = os.environ.get("WSL_DISTRO_NAME", "").strip()
+    platform_id = f"wsl{wsl_info['major']}" if wsl_info["is_wsl"] else "linux"
+    drifts = _detect_env_drifts(meta, os_info, wsl_distro, platform_id, active_shell, pkg_mgr)
+    if drifts:
+        drift_txt = ", ".join(f"{lbl} ({chg})" for lbl, chg in drifts)
+        print(f"  {AMB}!{RST} {DIM}Local environment drift noticed: {drift_txt}{RST}")
+        print(f"    {DIM}Run{RST} {BLU}hyperion doctor --fix{RST} {DIM}to reconfigure local hooks/terminal.{RST}")
+
     net_probe = env_map.get("HYPERION_NET_PROBE", "1") != "0"
-    if offline or not net_probe:
-        reason = "--offline" if offline else "HYPERION_NET_PROBE=0 (off-grid mode)"
-        print(f"    {DIM}• Skipped upstream check ({reason}).{RST}")
+    if not net_probe and "--force" not in args:
+        print(f"  {DIM}• Skipped upstream check (HYPERION_NET_PROBE=0 off-grid mode).{RST}")
         print(f"{BDR}{'─' * 66}{RST}\n")
         return 0
 
+    print(f"  {BLU}▸{RST} {SLV}Checking upstream repository (read-only)...{RST}")
     up = _probe_upstream_state(repo_slug, repo_dir, has_git_repo, timeout=8)
     _save_update_state(up)
 
     if up["offline"]:
-        print(f"    {AMB}!{RST} {DIM}Could not reach GitHub ({up['error'] or 'offline'}). Local repairs still applied.{RST}")
+        print(f"  {AMB}!{RST} {DIM}Could not reach GitHub ({up['error'] or 'offline'}).{RST}")
         print(f"{BDR}{'─' * 66}{RST}\n")
-        return 0
+        return 1
 
     if up["update_available"]:
         parts = []
@@ -1993,13 +2139,13 @@ def cmd_update(args):
         if up["commits_behind"] > 0:
             parts.append(f"+{up['commits_behind']} commit(s)")
         target_lbl = " · ".join(parts) or "latest"
-        print(f"    {GRN}↑{RST} Update available: {DIM}v{VERSION}{RST} → {WHT}{target_lbl}{RST}")
+        print(f"  {GRN}↑{RST} Update available: {DIM}v{VERSION}{RST} → {WHT}{target_lbl}{RST}")
         for ln in up.get("recent_commits", []):
-            print(f"      {DIM}· {ln}{RST}")
+            print(f"    {DIM}· {ln}{RST}")
         print(f"{BDR}{'─' * 66}{RST}")
         print(f"  Run {BLU}hyperion upgrade{RST} (or {BLU}hyperion upgrade -y{RST}) to install the update.\n")
     else:
-        print(f"    {GRN}✓{RST} Hyperion is up to date ({WHT}v{VERSION}{RST}).")
+        print(f"  {GRN}✓{RST} Hyperion is up to date ({WHT}v{VERSION}{RST}).")
         print(f"{BDR}{'─' * 66}{RST}\n")
     return 0
 
@@ -2171,6 +2317,81 @@ def cmd_uninstall(args):
     return 1
 
 
+def _remove_global_system_hooks(allow_interactive_sudo=False):
+    """Strip /etc/hyperion, global /etc/bash.bashrc + /root/.bashrc hooks & shared /usr/local/bin/hyperion* (0 stealth traces)."""
+    is_root = getattr(os, "geteuid", lambda: 1000)() == 0
+    if not is_root:
+        if not shutil.which("sudo"):
+            return False
+        if not allow_interactive_sudo and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0:
+            return False
+    sudo = [] if is_root else ["sudo"]
+    strip_py = r"""
+import sys
+from pathlib import Path
+S, E = "# >>> hyperion global >>>", "# <<< hyperion global <<<"
+for raw_p in sys.argv[1:]:
+    p = Path(raw_p)
+    if not p.is_file():
+        continue
+    lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+    out, i, changed = [], 0, False
+    while i < len(lines):
+        if lines[i].strip() == S:
+            changed = True
+            i += 1
+            while i < len(lines) and lines[i].strip() != E:
+                i += 1
+            i += 1
+            continue
+        out.append(lines[i])
+        i += 1
+    if changed:
+        while out and out[-1].strip() == "":
+            out.pop()
+        with open(p, "w", encoding="utf-8", newline="\n") as f:
+            if out:
+                f.write("\n".join(out) + "\n")
+"""
+    subprocess.run(sudo + ["python3", "-c", strip_py, "/etc/bash.bashrc", "/root/.bashrc"], check=False)
+    subprocess.run(sudo + ["rm", "-rf", "/etc/hyperion", "/etc/profile.d/hyperion.sh"], check=False)
+    shared_bins = [
+        "/usr/local/bin/hyperion",
+        "/usr/local/bin/hyperion-boot.py",
+        "/usr/local/bin/hyperion-gate",
+        "/usr/local/bin/hyperion-launch.sh",
+        "/usr/local/bin/hyperion-paste.sh",
+        "/usr/local/bin/hyperion-reload",
+        "/usr/local/bin/hyperion-top.py",
+        "/usr/local/bin/hyperion-vault",
+        "/usr/local/bin/tmux-clip",
+    ]
+    subprocess.run(sudo + ["rm", "-f"] + shared_bins, check=False)
+    return True
+
+
+def _sync_global_system_hooks_from_repo(repo_dir, wsl_env):
+    """Re-install root-owned /etc/hyperion + /usr/local/bin hooks when returning to Stealth OFF."""
+    if not repo_dir or not (repo_dir / "bin/hyperion-installer.py").is_file():
+        return False
+    is_root = getattr(os, "geteuid", lambda: 1000)() == 0
+    if not is_root and (not shutil.which("sudo") or subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0):
+        return False
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_hyp_inst_gl", str(repo_dir / "bin/hyperion-installer.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        class _SilentUI:
+            dry_run = False
+
+        mod.install_global_system_hooks(_SilentUI(), repo_dir, wsl_env, {"HYPERION_STEALTH": "0"}, lambda *_: None)
+        return True
+    except Exception:
+        return False
+
+
 def cmd_stealth(args):
     sub = args[0] if args else "status"
     env_map = parse_env_file(ENV_FILE)
@@ -2197,11 +2418,15 @@ def cmd_stealth(args):
         home_priv = (os.stat(HOME).st_mode & 0o077) == 0
         gc_ok = bool(shutil.which("gocryptfs"))
         fuse_ok = os.path.exists("/dev/fuse")
+        op_cfg = env_map.get("HYPERION_STEALTH_OPERATOR", "") or (os.environ.get("USER") or getpass.getuser())
+        gate_login = env_map.get("HYPERION_STEALTH_GATE_ON_LOGIN", "0") == "1"
         print(f"\n{WHT}HYPERION SECURITY & STEALTH{RST}")
         print(f"{BDR}{'─' * 62}{RST}")
-        print(f"  {DIM}Stealth Mode    :{RST} {GRN + 'ACTIVE (vanilla decoy shell)' + RST if stealth_on else DIM + 'OFF (normal launch)' + RST}")
+        print(f"  {DIM}Stealth Mode    :{RST} {GRN + 'ACTIVE (zero global trace)' + RST if stealth_on else DIM + 'OFF (normal multi-user launch)' + RST}")
+        print(f"  {DIM}Stealth Operator:{RST} {WHT}{op_cfg}{RST} {DIM}(case-sensitive · login-gate={'ON' if gate_login else 'keyword/manual'}){RST}")
         print(f"  {DIM}Core Vault      :{RST} {GRN + 'ENCRYPTED (gocryptfs)' + RST if core_init else AMB + 'not encrypted (run: hyperion stealth encrypt)' + RST}")
         print(f"  {DIM}Home Perms      :{RST} {(GRN if home_priv else AMB)}{home_mode}{RST} {DIM}({'private' if home_priv else 'readable by other local users; chmod 700 recommended'}){RST}")
+        print(f"  {DIM}Global /etc Hook:{RST} {SLV}{'present (root/multi-user active)' if os.path.isdir('/etc/hyperion') else 'absent (stealth clean)'}{RST}")
         print(f"  {DIM}Vault Engine    :{RST} {SLV}gocryptfs={'ok' if gc_ok else 'missing'} · /dev/fuse={'ok' if fuse_ok else 'missing'}{RST}")
         print(f"  {DIM}Off-Grid Mode   :{RST} {SLV}{'ON (zero outbound probes)' if env_map.get('HYPERION_NET_PROBE', '1') == '0' else 'OFF (online checks active)'}{RST}")
         print(f"{BDR}{'─' * 62}{RST}")
@@ -2218,6 +2443,11 @@ def cmd_stealth(args):
                     os.chmod(d, 0o700)
                 except Exception:
                     pass
+        if os.path.isdir("/etc/hyperion"):
+            if _remove_global_system_hooks(allow_interactive_sudo=False):
+                print(f"{GRN}[OK]{RST} Removed global /etc/hyperion & root hooks (zero traces for non-stealth accounts).")
+            else:
+                print(f"{AMB}[i]{RST} Global /etc/hyperion still present (run {BLU}sudo -v && hyperion stealth on{RST} to remove root hook).")
         if is_wsl():
             wp = _get_win_profile_paths()
             wt_s = _find_wt_settings(wp)
@@ -2225,7 +2455,7 @@ def cmd_stealth(args):
                 ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
                 try:
                     if strip_wt_background(wt_s, CONF_DIR / "backups" / ts):
-                        print(f"{GRN}[OK]{RST} Removed Hyperion wallpaper from Windows Terminal (PowerShell & WSL clean).")
+                        print(f"{GRN}[OK]{RST} Removed Hyperion wallpaper from Windows Terminal (PowerShell & all WSL profiles clean).")
                 except Exception:
                     pass
         print(f"{GRN}[OK]{RST} Stealth mode enabled & active vaults locked.")
@@ -2244,6 +2474,30 @@ def cmd_stealth(args):
                 return 1
             subprocess.run([str(vault_bin), "core-lock"], check=False)
         set_env_key("HYPERION_STEALTH", "0")
+        set_env_key("HYPERION_STEALTH_GATE_ON_LOGIN", "0")
+        if is_wsl():
+            wp = _get_win_profile_paths()
+            wt_s = _find_wt_settings(wp)
+            if wt_s:
+                ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+                bg_win = env_map.get("HYPERION_BG_IMAGE", "").strip()
+                if not bg_win or bg_win.lower() == "off" or not re.match(r"^[A-Za-z]:[\\/]", bg_win):
+                    if wp and wp.get("user_win"):
+                        bg_win = wp["user_win"].rstrip("\\") + "\\Pictures\\Wallpaper\\Hyperion-BG.jpg"
+                try:
+                    eff_op = float(env_map.get("HYPERION_BG_OPACITY", "0.28") or "0.28")
+                except Exception:
+                    eff_op = 0.28
+                try:
+                    if bg_win:
+                        update_wt_background(wt_s, CONF_DIR / "backups" / ts, bg_win_path=bg_win, opacity=eff_op)
+                        print(f"{GRN}[OK]{RST} Restored Hyperion wallpaper across WSL Windows Terminal profiles.")
+                except Exception:
+                    pass
+        meta = json.loads(META_FILE.read_text(encoding="utf-8")) if META_FILE.exists() else {}
+        rdir = Path(meta.get("repo_dir", "")) if meta.get("repo_dir") else None
+        if rdir and _sync_global_system_hooks_from_repo(rdir, is_wsl()):
+            print(f"{GRN}[OK]{RST} Restored global multi-user & root Hyperion hooks (/etc/hyperion).")
         print(f"{GRN}[OK]{RST} Stealth mode disabled. Hyperion will launch normally on new terminals.")
         return 0
 
@@ -2271,7 +2525,7 @@ def cmd_stealth(args):
 
 
 def _cmd_stealth_isolate():
-    """Guided dual-user isolation wizard (works on WSL 3/2/1 and all Linux distros)."""
+    """Guided dual-user isolation wizard (works on WSL 3/2/1 and all Linux distros, case-sensitive)."""
     if not sys.stdin.isatty():
         print(f"{RED}[ERROR]{RST} 'hyperion stealth isolate' requires an interactive terminal.")
         return 1
@@ -2299,7 +2553,7 @@ def _cmd_stealth_isolate():
     private_users = []
     if os.path.isdir("/home"):
         for entry in sorted(os.listdir("/home")):
-            if re.fullmatch(r"[a-z_][a-z0-9_-]{1,24}", entry):
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,30}", entry):
                 hpath = Path("/home") / entry
                 try:
                     if (os.stat(hpath).st_mode & 0o077) == 0 and subprocess.run(["id", entry], capture_output=True).returncode == 0:
@@ -2311,31 +2565,31 @@ def _cmd_stealth_isolate():
 
     print(f"\n{WHT}HYPERION DUAL-USER STEALTH ISOLATION{RST}")
     print(f"{BDR}{'─' * 68}{RST}")
-    print(f"  {SLV}This wizard enforces OS-level UID & visual isolation:{RST}")
-    print(f"  {DIM}1.{RST} Plain {WHT}{'wsl' if wsl_env else 'login'}{RST} opens the vanilla decoy user — ZERO Hyperion TUI & ZERO wallpaper.")
+    print(f"  {SLV}This wizard enforces OS-level UID & visual isolation (case-sensitive):{RST}")
+    print(f"  {DIM}1.{RST} Plain {WHT}{'wsl' if wsl_env else 'login'}{RST} & {WHT}root{RST} open vanilla Linux — ZERO Hyperion TUI, ZERO wallpaper & ZERO /etc trace.")
     print(f"  {DIM}2.{RST} Operator home is locked with {WHT}chmod 700{RST} + encrypted {WHT}gocryptfs{RST} core vault.")
-    print(f"  {DIM}3.{RST} Enter Hyperion ONLY via {WHT}{'wsl -u <operator> <keyword>' if wsl_env else 'su - <operator> -c <keyword>'}{RST} (1x passphrase).")
-    print(f"  {DIM}4.{RST} Typing {WHT}exit{RST} locks all vaults and returns directly to {WHT}{'PowerShell' if wsl_env else 'parent shell'}{RST}.")
+    print(f"  {DIM}3.{RST} Enter Hyperion via {WHT}{'wsl -u <Operator> (or wsl -u <Operator> <keyword>)' if wsl_env else 'su - <Operator>'} {RST}(1x passphrase).")
+    print(f"  {DIM}4.{RST} Dedicated hidden WT tab opens with wallpaper (0% leak to PowerShell); {WHT}exit{RST} locks & cleans all.")
     print(f"{BDR}{'─' * 68}{RST}\n")
 
     raw_decoy = input(f"  {BLU}›{RST} Default/decoy Linux user for plain '{'wsl' if wsl_env else 'login'}' [{default_decoy}]: ").strip()
     decoy_user = raw_decoy or default_decoy
-    if not re.fullmatch(r"[a-z_][a-z0-9_-]{1,24}", decoy_user):
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,30}", decoy_user):
         print(f"  {RED}[ERROR]{RST} Invalid decoy username '{decoy_user}'.")
         return 1
 
     cand_ops = [u for u in private_users if u != decoy_user]
-    default_op = cand_ops[0] if cand_ops else (cur_user if cur_user != decoy_user else "kaze")
-    raw_op = input(f"  {BLU}›{RST} Hidden Hyperion operator user [{default_op}]: ").strip()
+    default_op = cand_ops[0] if cand_ops else (cur_user if cur_user != decoy_user else "Kaze")
+    raw_op = input(f"  {BLU}›{RST} Hidden Hyperion operator user (case-sensitive) [{default_op}]: ").strip()
     op_user = raw_op or default_op
-    if not re.fullmatch(r"[a-z_][a-z0-9_-]{1,24}", op_user):
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,30}", op_user):
         print(f"  {RED}[ERROR]{RST} Invalid operator username '{op_user}'.")
         return 1
     if op_user == decoy_user:
         print(f"  {RED}[ERROR]{RST} Operator user and decoy user must be different.")
         return 1
 
-    raw_kw = input(f"  {BLU}›{RST} Secret trigger keyword (e.g. corax -> '{'wsl -u ' + op_user + ' corax' if wsl_env else 'su - ' + op_user + ' -c corax'}') [corax]: ").strip()
+    raw_kw = input(f"  {BLU}›{RST} Optional secret trigger keyword (e.g. corax -> '{'wsl -u ' + op_user + ' corax' if wsl_env else 'su - ' + op_user + ' -c corax'}') [corax]: ").strip()
     keyword = raw_kw or "corax"
     if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_-]{1,24}", keyword) or keyword in (
         "ls", "cd", "cat", "rm", "mv", "cp", "sh", "bash", "sudo", "su", "ssh", "git", "python", "python3", "tmux", "wsl", "hyperion"
@@ -2346,14 +2600,15 @@ def _cmd_stealth_isolate():
     # Preview exact role assignment & system actions before executing
     print(f"\n  {WHT}Role Assignment Summary:{RST}")
     print(f"    {DIM}Decoy user (plain {'wsl' if wsl_env else 'login'}):{RST} {WHT}{decoy_user}{RST} {DIM}(vanilla Linux · Hyperion REMOVED){RST}")
-    print(f"    {DIM}Operator (hidden TUI):  {RST} {GRN}{op_user}{RST} {DIM}(chmod 700 · Hyperion + vault + '{'wsl -u ' + op_user + ' ' + keyword if wsl_env else 'su - ' + op_user + ' -c ' + keyword}'){RST}")
+    print(f"    {DIM}Operator (hidden TUI):  {RST} {GRN}{op_user}{RST} {DIM}(case-sensitive · chmod 700 · vault · 'wsl -u {op_user}' / '{keyword}'){RST}")
     print(f"\n  {WHT}Planned System Actions:{RST}")
     print(f"    {DIM}•{RST} Ensure Linux users '{decoy_user}' (decoy) and '{op_user}' (operator) exist")
+    print(f"    {DIM}•{RST} Remove global /etc/hyperion & /root/.bashrc hooks (zero trace for root & decoy)")
     print(f"    {DIM}•{RST} Lock /home/{op_user} to chmod 700 (blocks '{decoy_user}' from seeing/reading files)")
     if wsl_env:
         print(f"    {DIM}•{RST} Set /etc/wsl.conf -> [user] default={decoy_user} (backup saved at /etc/wsl.conf.hyperion-bak)")
-        print(f"    {DIM}•{RST} Strip Hyperion wallpaper & theme from Windows Terminal defaults & WSL profile (PowerShell clean)")
-    print(f"    {DIM}•{RST} Enable stealth mode + encrypted gocryptfs core vault for '{op_user}'")
+        print(f"    {DIM}•{RST} Strip Hyperion wallpaper & theme from Windows Terminal defaults & all WSL profiles")
+    print(f"    {DIM}•{RST} Enable stealth login-gate + encrypted gocryptfs core vault for '{op_user}'")
     print(f"    {DIM}•{RST} Create private trigger /usr/local/bin/{keyword} (chown {op_user}:{op_user}, chmod 700)")
     print(f"    {DIM}•{RST} Remove any Hyperion hooks/binaries from decoy user '{decoy_user}'\n")
 
@@ -2362,7 +2617,11 @@ def _cmd_stealth_isolate():
         print(f"  {DIM}Cancelled. No system changes were made.{RST}\n")
         return 0
 
-    # 1. Ensure both decoy and operator Linux users exist
+    # 0. Remove any global multi-user/root hooks first (0 OPSEC traces in /etc or /root)
+    if _remove_global_system_hooks(allow_interactive_sudo=True):
+        print(f"  {GRN}✓{RST} Removed global /etc/hyperion & /root/.bashrc hooks (root & decoy stay vanilla)")
+
+    # 1. Ensure both decoy and operator Linux users exist (preserve exact case e.g. 'Kaze')
     for uname, role in ((decoy_user, "decoy"), (op_user, "operator")):
         if subprocess.run(["id", uname], capture_output=True).returncode != 0:
             if subprocess.run(["sudo", "useradd", "-m", "-s", "/bin/bash", uname]).returncode != 0:
@@ -2404,7 +2663,7 @@ def _cmd_stealth_isolate():
             ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
             try:
                 strip_wt_background(wt_s, CONF_DIR / "backups" / ts)
-                print(f"  {GRN}✓{RST} Cleaned Hyperion wallpaper from Windows Terminal (PowerShell & '{decoy_user}' clean)")
+                print(f"  {GRN}✓{RST} Cleaned Hyperion wallpaper from Windows Terminal (PowerShell & all WSL profiles clean)")
             except Exception as exc:
                 print(f"  {AMB}!{RST} Could not update Windows Terminal settings.json: {exc}")
 
@@ -2425,7 +2684,7 @@ def _cmd_stealth_isolate():
             print(f"  {RED}[ERROR]{RST} Failed to install Hyperion for {op_user}.")
             return 1
 
-    # 5. Initialize encrypted gocryptfs core vault & enable stealth mode for operator
+    # 5. Initialize encrypted gocryptfs core vault & configure case-sensitive login-gate for operator
     op_core = Path(f"/home/{op_user}/.local/share/.sysdata/.core/gocryptfs.conf")
     has_op_core = subprocess.run(["sudo", "test", "-f", str(op_core)]).returncode == 0
     if not has_op_core:
@@ -2434,21 +2693,9 @@ def _cmd_stealth_isolate():
     else:
         subprocess.run(["sudo", "-u", op_user, "-H", f"/home/{op_user}/.local/bin/hyperion", "stealth", "on"], check=False)
 
-    # Remove any old strict login gate from operator's .bashrc so plain `wsl -u <op>` stays a silent vanilla shell
-    strip_gate_py = (
-        "import sys; from pathlib import Path; p=Path(sys.argv[1]); "
-        "t=p.read_text(encoding='utf-8',errors='ignore') if p.exists() else ''; "
-        "s='# >>> hyperion stealth gate >>>'; e='# <<< hyperion stealth gate <<<'; "
-        "lines=t.splitlines(); out=[]; i=0\n"
-        "while i<len(lines):\n"
-        "  if lines[i].strip()==s:\n"
-        "    i+=1\n"
-        "    while i<len(lines) and lines[i].strip()!=e: i+=1\n"
-        "    i+=1; continue\n"
-        "  out.append(lines[i]); i+=1\n"
-        "p.write_text(('\\n'.join(out) + '\\n') if out else '', encoding='utf-8')\n"
-    )
-    subprocess.run(["sudo", "-u", op_user, "python3", "-c", strip_gate_py, f"/home/{op_user}/.bashrc"], check=False)
+    # Enable direct login-gate (`wsl -u <Operator>`) AND pin exact case-sensitive operator username
+    subprocess.run(["sudo", "-u", op_user, "-H", f"/home/{op_user}/.local/bin/hyperion", "config", "set", "HYPERION_STEALTH_GATE_ON_LOGIN", "1"], stdout=subprocess.DEVNULL, check=False)
+    subprocess.run(["sudo", "-u", op_user, "-H", f"/home/{op_user}/.local/bin/hyperion", "config", "set", "HYPERION_STEALTH_OPERATOR", op_user], stdout=subprocess.DEVNULL, check=False)
 
     # 6. Install private secret trigger command `/usr/local/bin/<keyword>` (owned by op_user, chmod 700!)
     trigger_path = f"/usr/local/bin/{keyword}"
@@ -2476,13 +2723,13 @@ def _cmd_stealth_isolate():
             tmp_uninst.unlink(missing_ok=True)
 
     box_rows = [
-        f"Plain {'wsl' if wsl_env else 'login':<8}  {WHT}{decoy_user}{RST} {DIM}(vanilla Linux · zero TUI & zero wallpaper){RST}",
+        f"Plain {'wsl' if wsl_env else 'login':<8}  {WHT}{decoy_user}{RST} / {WHT}root{RST} {DIM}(vanilla Linux · zero TUI, zero wallpaper, zero /etc trace){RST}",
     ]
     if wsl_env:
-        box_rows.append(f"Enter Hyperion  {BLU}wsl -u {op_user} {keyword}{RST} {DIM}(1x passphrase · live bg · exit to PowerShell){RST}")
+        box_rows.append(f"Enter Hyperion  {BLU}wsl -u {op_user}{RST} {DIM}or{RST} {BLU}wsl -u {op_user} {keyword}{RST} {DIM}(1x passphrase · dedicated tab){RST}")
         box_rows.append(f"Apply now       {AMB}Run 'wsl --shutdown' once in PowerShell for default={decoy_user}{RST}")
     else:
-        box_rows.append(f"Enter Hyperion  {BLU}su - {op_user} -c {keyword}{RST} {DIM}(1x passphrase · auto-locks on exit){RST}")
+        box_rows.append(f"Enter Hyperion  {BLU}su - {op_user}{RST} {DIM}or{RST} {BLU}su - {op_user} -c {keyword}{RST} {DIM}(1x passphrase · auto-locks on exit){RST}")
     if str(repo_dir).startswith(f"/home/{decoy_user}/"):
         box_rows.append(f"Cleanup tip     {DIM}Safe to delete {repo_dir} ('{op_user}' has its own copy){RST}")
     box_rows.append(f"Hardening tip   {DIM}Verify login first, then optionally drop '{decoy_user}' from sudo{RST}")
@@ -2513,14 +2760,14 @@ def cmd_help():
                                               Hide Hyperion behind decoy shell & encrypted auth gate
   hyperion login                              Authenticate into stealth Hyperion session
   hyperion lock                               Immediately lock all project vaults & enable stealth
-  hyperion update [--offline | --check | --fix-deps | --full]
-                                              Re-scan distro/env, self-repair configs & check GitHub
+  hyperion doctor [--fix | --check]           Diagnose environment (add --fix to self-repair)
+  hyperion repair [--check | --fix-deps]      Re-scan distro/shell/terminal & self-repair configs
+  hyperion update                             Check GitHub for newer releases/commits (apt-style)
   hyperion upgrade [-y | --force | --full]    Install detected updates from GitHub (apt-style)
   hyperion launch                             Start a Hyperion tmux session with telemetry HUD
   hyperion reload                             Reload hyperion.env and hot-restart the top HUD pane
   hyperion hud [toggle|on|off]                Toggle fullscreen zoom or default HUD auto-launch
   hyperion config [list|get|set|edit]         Inspect or update ~/.config/hyperion/hyperion.env
-  hyperion doctor                             Run environment, font, clipboard & Ollama diagnostics
   hyperion uninstall [--purge]                Cleanly remove Hyperion and restore shell configs
   hyperion version                            Show installed version
 """)
@@ -2562,7 +2809,9 @@ def main():
     if cmd == "config":
         return cmd_config(rest)
     if cmd == "doctor":
-        return cmd_doctor()
+        return cmd_doctor(rest)
+    if cmd == "repair":
+        return cmd_repair(rest)
     if cmd == "update":
         return cmd_update(rest)
     if cmd == "upgrade":

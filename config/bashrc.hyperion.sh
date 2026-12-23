@@ -1,13 +1,23 @@
 # === HYPERION SHELL MODULE ===
+if [ "${_HYPERION_BASH_LOADED:-0}" = "1" ] && [ -n "${TMUX:-}" ]; then
+    return 0
+fi
+_HYPERION_BASH_LOADED=1
+
 case ":$PATH:" in
     *":$HOME/.local/bin:"*) ;;
     *) export PATH="$HOME/.local/bin:$PATH" ;;
 esac
 
-if [ -f "$HOME/.config/hyperion/hyperion.env" ]; then
+_HYPERION_CONF_DIR="$HOME/.config/hyperion"
+_HYPERION_BIN_DIR="$HOME/.local/bin"
+[ -d "$_HYPERION_CONF_DIR" ] || [ ! -d "/etc/hyperion" ] || _HYPERION_CONF_DIR="/etc/hyperion"
+[ -x "$_HYPERION_BIN_DIR/hyperion-launch.sh" ] || [ ! -x "/usr/local/bin/hyperion-launch.sh" ] || _HYPERION_BIN_DIR="/usr/local/bin"
+
+if [ -f "$_HYPERION_CONF_DIR/hyperion.env" ]; then
     set -a
     # shellcheck disable=SC1090
-    source "$HOME/.config/hyperion/hyperion.env"
+    source "$_HYPERION_CONF_DIR/hyperion.env"
     set +a
 fi
 
@@ -18,18 +28,23 @@ if [ -n "${HYPERION_CORE_MOUNT:-}" ] && [ -f "$HYPERION_CORE_MOUNT/hyperion.env"
     set +a
 fi
 
-# Stealth mode: exit cleanly into a 100% vanilla Linux shell with 0ms overhead
+# Stealth mode: either invoke cryptographic AUTH GATE directly on operator login, or exit into 0ms vanilla shell
 if [ "${HYPERION_STEALTH:-0}" = "1" ] && [ "${HYPERION_STEALTH_BYPASS:-0}" != "1" ] && [ "${HYPERION_AUTH_SESSION:-0}" != "1" ]; then
+    if [ "${HYPERION_STEALTH_GATE_ON_LOGIN:-0}" = "1" ] && [[ $- == *i* ]] && [ -t 0 ] && [ -t 1 ] && [ -z "${TMUX:-}" ] && [ "${TERM_PROGRAM:-}" != "vscode" ] && [ -z "${VSCODE_IPC_HOOK_CLI:-}" ] && [ -x "$_HYPERION_BIN_DIR/hyperion-gate" ]; then
+        "$_HYPERION_BIN_DIR/hyperion-gate" --operator --strict
+        exit $?
+    fi
     return 0
 fi
 
 # Isolate Hyperion's Starship theme so distro configs (~/.config/starship.toml) are never overwritten
-if [ -f "$HOME/.config/hyperion/starship.toml" ]; then
-    export STARSHIP_CONFIG="$HOME/.config/hyperion/starship.toml"
+if [ -f "$_HYPERION_CONF_DIR/starship.toml" ]; then
+    export STARSHIP_CONFIG="$_HYPERION_CONF_DIR/starship.toml"
 fi
+export STARSHIP_LOG="${STARSHIP_LOG:-error}"
 
 _hyperion_sync_identity() {
-    local _u="" _h="" _k _v _env_src="$HOME/.config/hyperion/hyperion.env"
+    local _u="" _h="" _k _v _env_src="$_HYPERION_CONF_DIR/hyperion.env"
     [ -n "${HYPERION_CORE_MOUNT:-}" ] && [ -f "$HYPERION_CORE_MOUNT/hyperion.env" ] && _env_src="$HYPERION_CORE_MOUNT/hyperion.env"
     if [ -f "$_env_src" ]; then
         while IFS='=' read -r _k _v || [ -n "$_k" ]; do
@@ -57,7 +72,7 @@ _hyperion_sync_identity
 
 # Shell wrapper keeps current shell prompt identity instantly in sync after `hyperion user|host|config`
 hyperion() {
-    local _bin="$HOME/.local/bin/hyperion"
+    local _bin="$_HYPERION_BIN_DIR/hyperion"
     if [ -x "$_bin" ]; then
         "$_bin" "$@"
     else
@@ -66,7 +81,7 @@ hyperion() {
     local _rc=$?
     if [ "$_rc" -eq 0 ]; then
         case "${1:-}" in
-            user|host|config|update|upgrade)
+            user|host|config|update|upgrade|repair|doctor)
                 _hyperion_sync_identity
                 ;;
         esac
@@ -75,13 +90,13 @@ hyperion() {
 }
 
 # Auto-launch persistent HUD or boot splash on interactive top-level shells
-if [[ $- == *i* ]] && [ -z "${TMUX:-}" ] && [ -z "${CORAX_MODE:-}" ] && [ "${TERM_PROGRAM:-}" != "vscode" ] && [ -z "${VSCODE_IPC_HOOK_CLI:-}" ]; then
-    if [ "${HYPERION_HUD_ENABLED:-1}" = "1" ] && command -v tmux >/dev/null 2>&1 && [ -x "$HOME/.local/bin/hyperion-launch.sh" ]; then
-        "$HOME/.local/bin/hyperion-launch.sh" && exit
-    elif [ "${HYPERION_BOOT_ENABLED:-1}" = "1" ] && [ -z "${_HYPERION_BOOTED:-}" ] && [ -x "$HOME/.local/bin/hyperion-boot.py" ]; then
+if [[ $- == *i* ]] && [ -t 0 ] && [ -t 1 ] && [ -z "${TMUX:-}" ] && [ -z "${CORAX_MODE:-}" ] && [ "${TERM_PROGRAM:-}" != "vscode" ] && [ -z "${VSCODE_IPC_HOOK_CLI:-}" ]; then
+    if [ "${HYPERION_HUD_ENABLED:-1}" = "1" ] && command -v tmux >/dev/null 2>&1 && [ -x "$_HYPERION_BIN_DIR/hyperion-launch.sh" ]; then
+        "$_HYPERION_BIN_DIR/hyperion-launch.sh" && exit
+    elif [ "${HYPERION_BOOT_ENABLED:-1}" = "1" ] && [ -z "${_HYPERION_BOOTED:-}" ] && [ -x "$_HYPERION_BIN_DIR/hyperion-boot.py" ]; then
         if [ -z "${SSH_TTY:-}" ] || [ "${HYPERION_BOOT_SSH:-0}" = "1" ]; then
             export _HYPERION_BOOTED=1
-            python3 "$HOME/.local/bin/hyperion-boot.py"
+            python3 "$_HYPERION_BIN_DIR/hyperion-boot.py"
         fi
     fi
 fi
@@ -90,8 +105,8 @@ fi
 if [ -z "${HYPERION_SESSION_ID:-}" ]; then
     export HYPERION_SESSION_ID="shell-$$"
 fi
-if [ -z "${TMUX:-}" ] && [ -x "$HOME/.local/bin/hyperion-vault" ]; then
-    trap '"$HOME/.local/bin/hyperion-vault" session-cleanup "$HYPERION_SESSION_ID" >/dev/null 2>&1 || true' EXIT
+if [ -z "${TMUX:-}" ] && [ -x "$_HYPERION_BIN_DIR/hyperion-vault" ]; then
+    trap '"$_HYPERION_BIN_DIR/hyperion-vault" session-cleanup "$HYPERION_SESSION_ID" >/dev/null 2>&1 || true' EXIT
 fi
 
 # Remove loud green background highlight on 777 directories (NTFS / WSL)
@@ -125,7 +140,10 @@ elif command -v batcat >/dev/null 2>&1; then
 fi
 
 # Load Hyperion Workspaces (hws) engine
-[ -f "$HOME/.config/hyperion/hws.sh" ] && source "$HOME/.config/hyperion/hws.sh"
+if [ -f "$_HYPERION_CONF_DIR/hws.sh" ]; then
+    # shellcheck disable=SC1090
+    source "$_HYPERION_CONF_DIR/hws.sh"
+fi
 
 # Pure-Bash 0ms prompt path resolver + Passive Active-HWS Directory Detector
 _hyperion_pwd_hook() {

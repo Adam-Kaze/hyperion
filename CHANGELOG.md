@@ -8,26 +8,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [1.1.0] - 2026-12-23
 
-Universal Multi-Distro, Zero-Bloat Selective Installer & `apt`-Style Self-Repairing Update Architecture.
+Universal Multi-Distro Selective Installer, Strict CLI Separation, Zero-Leak Dedicated Stealth Tab & Multi-User/Root Support.
 
 ### Added
 
 - **Multi-Shell Native Adapters (`config/bashrc.hyperion.sh`, `config/zshrc.hyperion.sh`, `config/hyperion.fish`):**
   - Full first-class support for **Bash**, **Zsh** (Kali/Garuda/Arch), and **Fish** (CachyOS default!) with identical 0ms prompt path cloaking (`HYPERION_DIR`), `hws` shortcuts/vaults, live identity sync, and zero-trace stealth exit.
   - Selective deployment via `--shell auto|bash|zsh|fish`: installer deploys **only** the active shell adapter and platform binaries (skips Windows `tmux-clip` on Native Linux; skips Linux desktop theme dir on WSL) for 0 KB extra RAM overhead.
-- **Self-Repairing `hyperion update` & `apt`-Style `hyperion upgrade [-y]` (`bin/hyperion`):**
-  - `hyperion update [--offline|--check|--fix-deps|--full]` re-scans live OS/distro, WSL distro registration, active shell, package manager, display server, and Python runtime; automatically detects & self-repairs drift (e.g. `Ubuntu 24.04 -> 26.04`, `Ubuntu -> Kali Linux / CachyOS`, `bash -> fish/zsh`); audits distro dependencies; and probes GitHub read-only without mutating remote code.
-  - `hyperion upgrade [-y|--force|--full]` installs detected upstream updates with an interactive confirmation prompt (or unattended `-y`), supporting `hyperion update && hyperion upgrade -y` while preserving `hyperion.env`, vaults, and stealth isolation.
+- **Strict CLI Separation (`bin/hyperion`):**
+  - `hyperion doctor` — pure read-only environment X-Ray diagnostics (now also flags live OS/distro/shell drift).
+  - `hyperion doctor --fix` *(alias `hyperion repair [--check|--fix-deps|--full]`)* — dedicated zero-network local environment sync & self-repair engine (handles `Ubuntu 24.04 -> 26.04`, `Ubuntu -> Kali/CachyOS`, `bash -> fish/zsh`, permissions, Starship isolation, and terminal reconfig).
+  - `hyperion update` — pure read-only GitHub upstream check (mirrors `sudo apt update`; never mutates local configs).
+  - `hyperion upgrade [-y|--force|--full]` — installs detected upstream updates with an interactive confirmation prompt (or unattended `-y`), supporting `hyperion update && hyperion upgrade -y` while preserving `hyperion.env`, vaults, and stealth isolation.
+- **Mode Stealth OFF Multi-User & `root` Support (`bin/hyperion-installer.py`, `bin/hyperion-launch.sh`):**
+  - Installs root-owned shared runtime (`/usr/local/bin/hyperion*` + `/etc/hyperion/`, `root:root`, `chmod 755`/`644`) with strictly TTY-guarded hooks in `/etc/bash.bashrc` and `/root/.bashrc` so `wsl -u root` and other WSL accounts load Hyperion cleanly without touching `/home/<operator>`.
+  - Automatically removes all `/etc/hyperion` and `/root/.bashrc` hooks when Stealth Mode is enabled (zero OPSEC traces).
+- **Zero-Leak Dedicated Stealth Tab & Case-Sensitive Auth (`bin/hyperion-gate`, `bin/hyperion`):**
+  - In Stealth ON inside Windows Terminal, `hyperion-gate` registers a temporary hidden WT profile and launches Hyperion in a dedicated tab via `wt.exe` (0% wallpaper leak to open PowerShell, CMD, Azure Cloud Shell, Visual Studio Developer Prompt, or Git Bash tabs), removing the hidden profile and locking all vaults automatically on exit (with automatic in-place fallback outside WT).
+  - Full case-sensitive operator verification (`Kaze` ≠ `kaze`) supporting both direct `wsl -u <Operator>` login-gate and `wsl -u <Operator> <keyword>`.
 - **Native Linux Terminal Themes & Void/Immutable OS Support (`bin/hyperion-installer.py`, `install.sh`):**
   - Added selective themes for **Konsole** (KDE/CachyOS), **WezTerm**, and **Foot** alongside Kitty, Alacritty, and Ghostty, plus live Kitty background reload in `hyperion bg`.
   - Added `xbps-install` (Void Linux) support, rolling-release-safe `pacman` handling (zero partial upgrades), and graceful user-space mode for Immutable OSes (Fedora Silverblue, Bazzite, SteamOS, NixOS).
 
 ### Fixed
 
-- **Deterministic Windows Terminal WSL Profile Matching:** Replaced fragile exact-name matching with Microsoft's official `uuid5` UTF-16LE WSL namespace GUID (`2bde4a90-d05f-401c-9492-e40884ead1d8`), normalized fuzzy matching (`Ubuntu-26.04` ↔ `Ubuntu 26.04.1 LTS`, `kali-linux` ↔ `Kali Linux`), and auto-upsert of new distro profiles so upgrading or switching WSL distros never hijacks an older `Ubuntu-24.04` profile.
+- **All-WSL Windows Terminal Profile Sync & Smart `defaultProfile`:** Applies `Hyperion Carbon` + wallpaper across **all WSL profiles** (including generic `WSL`, deterministic `uuid5` UTF-16LE active distro GUID, and fuzzy-matched Store profiles like `Ubuntu 26.04.1 LTS`) while keeping `profiles.defaults` and non-WSL Windows apps untouched; automatically updates stale WSL `defaultProfile` (e.g. `Ubuntu-24.04 -> Ubuntu-26.04`) and backs up both `settings.json` (with capped rotation) and `Hyperion-BG.jpg` before any overwrite.
+- **Starship `scan_timeout` Warning When Launching WSL from Windows System Folders:** Auto-switches cwd to `$HOME` when starting from `/mnt/<drive>/Windows/...` (e.g. Admin PowerShell `C:\Windows\System32`) or root `/mnt/<drive>/Users/<user>` (preserving deeper Windows project folders), raises `scan_timeout` to `30` ms, and exports `STARSHIP_LOG=error` across Bash/Zsh/Fish.
 - **Zero-Mutation Starship Isolation:** Moved Hyperion's Starship config to `~/.config/hyperion/starship.toml` via session-scoped `STARSHIP_CONFIG` so distro-managed `~/.config/starship.toml` files (CachyOS/Garuda) are never overwritten or broken on distro upgrades.
 - **Cross-Distro Runtime Probes & TrueColor:** Replaced Debian-specific `hostname -I` dependency with distro-agnostic `ip -4 addr` + stdlib UDP socket probe (works off-grid & on Arch/CachyOS/Alpine); prioritized live hostname over `install.meta`; expanded `tmux` TrueColor to `,*:Tc` / `,*:RGB` for all modern terminals; added Wayland (`WAYLAND_DISPLAY`) vs X11 (`DISPLAY`) clipboard awareness (`wl-clipboard` → `xclip` → `xsel`); added `eza` → `lsd` → GNU `ls` → POSIX/BusyBox `ls` fallback chain.
-- **Multi-Profile Stealth Strip:** `strip_wt_background()` now cleans Hyperion wallpaper/scheme from `profiles.defaults` and all WSL profiles across multi-distro `settings.json` setups.
+- **Multi-Profile Stealth Strip:** `strip_wt_background()` now cleans `profiles.defaults`, temporary hidden stealth profiles, and all WSL profiles across multi-distro `settings.json` setups while preserving unrelated custom non-WSL backgrounds.
 
 ## [1.0.0] - 2026-12-18
 

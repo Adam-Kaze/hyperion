@@ -26,7 +26,7 @@
 | **WSL 3 First, Universal Everywhere** | Native **WSL 3** (`wslc` + deterministic Windows Terminal WSL GUID matching + UTF-16 clipboard) plus zero-bloat selective installs across **WSL 2/1** and **any Linux distro** (CachyOS, Arch, Ubuntu, Debian, Kali, Fedora, openSUSE, Void, Alpine, Immutable OS) with **Bash, Zsh & Fish** adapters. |
 | **Isolated `tmux` Architecture** | Runs on a dedicated `tmux -L hyperion` socket with wildcard 24-bit TrueColor (`*:RGB`) and isolated `STARSHIP_CONFIG` (`~/.config/hyperion/starship.toml`) so distro updates never break your setup. |
 | **Live Zero-Friction Customization** | Change operator name (`hyperion user`), host/server (`hyperion host`), or terminal wallpaper & opacity (`hyperion bg pick`) live—no manual file editing, no `sudo`, no restarts. |
-| **Self-Repairing `update` & `apt`-Style `upgrade`** | `hyperion update` re-scans distro/shell/dependencies, self-repairs config drift (e.g. Ubuntu 24.04 → 26.04 or Ubuntu → Kali/CachyOS), and checks GitHub; `hyperion upgrade -y` applies repository updates cleanly with live HUD hot-reload. |
+| **Self-Repairing `doctor --fix` & `apt`-Style `update`/`upgrade`** | `hyperion doctor --fix` (`hyperion repair`) re-scans distro/shell/dependencies and self-repairs config drift (e.g. Ubuntu 24.04 → 26.04 or Ubuntu → Kali/CachyOS); `hyperion update && hyperion upgrade -y` checks and installs GitHub updates cleanly with live HUD hot-reload. |
 | **Encrypted Project Vaults & Stealth Mode** | Lock any `hws` project with `gocryptfs` (AES-256-GCM; unlock once per terminal session, auto-lock on exit) and hide Hyperion behind a vanilla decoy user + cryptographic auth gate (`hyperion stealth isolate`). |
 | **OPSEC & Air-Gapped Ready** | Local `.env` / workspace registries never enter Git; set `HYPERION_NET_PROBE=0` for strict off-grid sessions with zero outbound probes. |
 
@@ -102,15 +102,18 @@ The interactive TrueColor TUI installer provisions everything in a single pass:
 
 ---
 
-## Updating & Self-Repairing (`apt`-Style)
+## Updating, Upgrading & Self-Repairing
 
-Hyperion separates **environment self-repair + upstream check** (`update`) from **installing remote code** (`upgrade`), mirroring `sudo apt update && sudo apt upgrade -y`:
+Hyperion cleanly separates **local diagnostics/self-repair** (`doctor` / `repair`) from **upstream repository updates** (`update` / `upgrade`), mirroring `brew doctor` + `sudo apt update && sudo apt upgrade -y`:
 
 ```bash
-hyperion update                   # Re-scan distro/shell/deps, self-repair configs & check GitHub
-hyperion update --offline         # Local distro/env scan & self-repair only (zero network)
-hyperion update --check           # Read-only audit of drift & available updates
-hyperion update --fix-deps        # Also install missing OS dependencies via your distro pkg manager
+# Local diagnostics & self-repair (zero network)
+hyperion doctor                   # Read-only health check (OS, shell, font, clipboard, Ollama, vaults)
+hyperion doctor --fix             # Re-scan distro/shell/WT & auto-repair local drift (alias: hyperion repair)
+hyperion repair --fix-deps        # Also install missing OS dependencies via your distro package manager
+
+# Upstream GitHub updates (apt-style)
+hyperion update                   # Fetch & check GitHub for newer releases/commits (read-only)
 hyperion upgrade                  # Review & confirm installing detected updates from GitHub
 hyperion upgrade -y               # Unattended upgrade (or chain: hyperion update && hyperion upgrade -y)
 hyperion upgrade --force -y       # Force reinstall even if already on the latest version
@@ -129,9 +132,9 @@ hyperion upgrade --force -y       # Force reinstall even if already on the lates
 | `hyperion bg [pick\|<image>\|opacity <v>\|off\|reset]` | Pick or apply terminal wallpaper & opacity live (auto-backs up Windows Terminal `settings.json`) |
 | `hyperion stealth [status\|on\|off\|encrypt\|isolate]` | Hide Hyperion behind a vanilla decoy shell & encrypted `gocryptfs` auth gate (single-user or dual-user OS isolation) |
 | `hyperion login` / `hyperion lock` | Authenticate into a stealth Hyperion session, or immediately lock all vaults & engage stealth |
-| `hyperion update [--offline\|--check\|--fix-deps]` | Re-scan distro/shell/deps, self-repair local configs & check GitHub (read-only) |
+| `hyperion doctor [--fix\|--check]` | Read-only environment X-Ray; pass `--fix` (or `hyperion repair`) to self-repair distro/shell/terminal drift |
+| `hyperion update` | Check GitHub for newer releases/commits (read-only, like `apt update`) |
 | `hyperion upgrade [-y\|--force\|--full]` | Install detected updates from GitHub (`-y` skips confirmation prompt) |
-| `hyperion doctor` | Audit platform, Python, `tmux`, Starship, Nerd Font, UTF-16 clipboard, Ollama, `hws`, and version status |
 | `hyperion reload` | Re-read `~/.config/hyperion/hyperion.env` and hot-restart the top HUD pane |
 | `hyperion config [list\|get\|set\|edit]` | Inspect or update `~/.config/hyperion/hyperion.env` (auto-reloads HUD on `set`) |
 | `hyperion hud [toggle\|on\|off]` | Toggle fullscreen workspace zoom or default HUD auto-launch |
@@ -183,9 +186,9 @@ Hyperion provides two layers of cryptographic protection that work identically a
    - Unlock once per session when entering the project; move freely in and out during that session; automatically unmounts and removes the temporary mountpoint when the terminal closes.
 2. **Hidden Operator & Decoy Shell (`hyperion stealth`):**
    - **Single-User Stealth (`hyperion stealth on` / `hyperion stealth encrypt`):** New terminals open as a 100% vanilla Linux shell with zero Hyperion TUI or trace; run `hyperion login` to authenticate via passphrase into your encrypted session.
-   - **Enterprise Dual-User OS Isolation (`hyperion stealth isolate`):** Provisions a dedicated `chmod 700` hidden operator Linux account with an encrypted core vault, configures `/etc/wsl.conf` (`[user] default=<decoy>`), cleans Hyperion wallpaper/theme out of Windows Terminal defaults (so PowerShell & the decoy user stay 100% vanilla), and installs a private `chmod 700` trigger keyword (`/usr/local/bin/<keyword>`):
-     - **WSL (PowerShell):** Plain `wsl` opens the vanilla decoy user (e.g. `student`); enter Hyperion via `wsl -u <operator> <keyword>` (e.g. `wsl -u kaze corax`) → prompts 1x passphrase → exits directly back to PowerShell & re-locks everything on `exit`.
-     - **Any Linux Distro:** Standard login opens the decoy user; enter Hyperion via `su - <operator> -c <keyword>` (1x passphrase, auto-locks on `exit`).
+   - **Enterprise Dual-User OS Isolation (`hyperion stealth isolate`):** Provisions a dedicated `chmod 700` hidden operator Linux account (case-sensitive, e.g. `Kaze`) with an encrypted core vault, removes all global `/etc/hyperion` & `/root/.bashrc` hooks (so `root` and decoy users stay 100% vanilla with zero traces), configures `/etc/wsl.conf` (`[user] default=<decoy>`), cleans Hyperion wallpaper/theme out of Windows Terminal defaults and all WSL profiles, and enables cryptographic login-gate + optional private `chmod 700` trigger keyword (`/usr/local/bin/<keyword>`):
+     - **WSL (PowerShell):** Plain `wsl` opens the vanilla decoy user (e.g. `student`) and `wsl -u root` opens vanilla `root`; enter Hyperion via `wsl -u <Operator>` or `wsl -u <Operator> <keyword>` (e.g. `wsl -u Kaze` / `wsl -u Kaze corax`) → prompts 1x passphrase → opens a dedicated hidden-profile Windows Terminal tab with full wallpaper (0% leak to open PowerShell/CMD tabs) → exits & re-locks everything cleanly.
+     - **Any Linux Distro:** Standard login opens the decoy user; enter Hyperion via `su - <Operator>` or `su - <Operator> -c <keyword>` (1x passphrase, auto-locks on exit).
 
 ---
 

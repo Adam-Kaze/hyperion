@@ -16,8 +16,12 @@ if [ -n "${HYPERION_CORE_MOUNT:-}" ] && [ -f "$HYPERION_CORE_MOUNT/hyperion.env"
     set +a
 fi
 
-# Stealth mode: exit cleanly into a 100% vanilla Zsh shell with 0ms overhead
+# Stealth mode: invoke cryptographic AUTH GATE directly on operator login, or exit into 0ms vanilla Zsh
 if [ "${HYPERION_STEALTH:-0}" = "1" ] && [ "${HYPERION_STEALTH_BYPASS:-0}" != "1" ] && [ "${HYPERION_AUTH_SESSION:-0}" != "1" ]; then
+    if [ "${HYPERION_STEALTH_GATE_ON_LOGIN:-0}" = "1" ] && [[ -o interactive ]] && [ -t 0 ] && [ -t 1 ] && [ -z "${TMUX:-}" ] && [ "${TERM_PROGRAM:-}" != "vscode" ] && [ -z "${VSCODE_IPC_HOOK_CLI:-}" ] && [ -x "$HOME/.local/bin/hyperion-gate" ]; then
+        "$HOME/.local/bin/hyperion-gate" --operator --strict
+        exit $?
+    fi
     return 0
 fi
 
@@ -25,6 +29,7 @@ fi
 if [ -f "$HOME/.config/hyperion/starship.toml" ]; then
     export STARSHIP_CONFIG="$HOME/.config/hyperion/starship.toml"
 fi
+export STARSHIP_LOG="${STARSHIP_LOG:-error}"
 
 _hyperion_sync_identity() {
     local _u="" _h="" _k _v _env_src="$HOME/.config/hyperion/hyperion.env"

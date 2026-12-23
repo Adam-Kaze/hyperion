@@ -116,6 +116,44 @@ if [ "${#CLEANED_SHELLS[@]}" -gt 0 ]; then
     printf '  %s✓%s Cleaned Hyperion hook(s): %s\n' "$C_GRN" "$C_RST" "${CLEANED_SHELLS[*]}"
 fi
 
+# 2b. Clean global root-owned hooks if running as root or passwordless sudo is active
+if [ -d "/etc/hyperion" ] && { [ "$(id -u)" -eq 0 ] || sudo -n true >/dev/null 2>&1; }; then
+    SUDO_CMD=()
+    [ "$(id -u)" -ne 0 ] && SUDO_CMD=(sudo)
+    "${SUDO_CMD[@]}" python3 - /etc/bash.bashrc /root/.bashrc << 'PYEOF' || true
+import sys
+from pathlib import Path
+S, E = "# >>> hyperion global >>>", "# <<< hyperion global <<<"
+for raw_p in sys.argv[1:]:
+    p = Path(raw_p)
+    if not p.is_file():
+        continue
+    lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+    out, i, changed = [], 0, False
+    while i < len(lines):
+        if lines[i].strip() == S:
+            changed = True
+            i += 1
+            while i < len(lines) and lines[i].strip() != E:
+                i += 1
+            i += 1
+            continue
+        out.append(lines[i])
+        i += 1
+    if changed:
+        while out and out[-1].strip() == "":
+            out.pop()
+        with open(p, "w", encoding="utf-8", newline="\n") as f:
+            if out:
+                f.write("\n".join(out) + "\n")
+PYEOF
+    "${SUDO_CMD[@]}" rm -rf /etc/hyperion /etc/profile.d/hyperion.sh \
+        /usr/local/bin/hyperion /usr/local/bin/hyperion-boot.py /usr/local/bin/hyperion-gate \
+        /usr/local/bin/hyperion-launch.sh /usr/local/bin/hyperion-paste.sh /usr/local/bin/hyperion-reload \
+        /usr/local/bin/hyperion-top.py /usr/local/bin/hyperion-vault /usr/local/bin/tmux-clip || true
+    printf '  %s✓%s Cleaned global /etc/hyperion & /root/.bashrc hooks\n' "$C_GRN" "$C_RST"
+fi
+
 # 3. Restore legacy v1.0.0 ~/.config/starship.toml ONLY if Hyperion previously overwrote it
 if [ -f "$HOME/.config/starship.toml" ] && grep -q "HYPERION_PROMPT_USER" "$HOME/.config/starship.toml" 2>/dev/null; then
     LATEST_STARSHIP=""

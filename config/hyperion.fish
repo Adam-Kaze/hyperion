@@ -31,14 +31,21 @@ if set -q HYPERION_CORE_MOUNT; and test -n "$HYPERION_CORE_MOUNT"
     _hyperion_load_env_file "$HYPERION_CORE_MOUNT/hyperion.env"
 end
 
-# Stealth mode: exit cleanly into a 100% vanilla Fish shell with 0ms overhead
+# Stealth mode: invoke cryptographic AUTH GATE directly on operator login, or exit into 0ms vanilla Fish
 if test "$HYPERION_STEALTH" = "1"; and test "$HYPERION_STEALTH_BYPASS" != "1"; and test "$HYPERION_AUTH_SESSION" != "1"
+    if test "$HYPERION_STEALTH_GATE_ON_LOGIN" = "1"; and status is-interactive; and not set -q TMUX; and test "$TERM_PROGRAM" != "vscode"; and not set -q VSCODE_IPC_HOOK_CLI; and test -x "$HOME/.local/bin/hyperion-gate"
+        "$HOME/.local/bin/hyperion-gate" --operator --strict
+        exit $status
+    end
     return 0
 end
 
 # Isolate Hyperion's Starship theme so distro configs (~/.config/starship.toml) are never overwritten
 if test -f "$HOME/.config/hyperion/starship.toml"
     set -gx STARSHIP_CONFIG "$HOME/.config/hyperion/starship.toml"
+end
+if not set -q STARSHIP_LOG
+    set -gx STARSHIP_LOG error
 end
 
 function _hyperion_sync_identity

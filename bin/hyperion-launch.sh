@@ -1,23 +1,64 @@
 #!/usr/bin/env bash
 set -u
 
+# Resolve runtime directories (per-user first, root-owned system fallback for `wsl -u root` & multi-user)
+if [ -x "$HOME/.local/bin/hyperion-top.py" ] || [ -f "$HOME/.local/bin/hyperion-top.py" ]; then
+    HYPERION_BIN_DIR="$HOME/.local/bin"
+elif [ -f "/usr/local/bin/hyperion-top.py" ]; then
+    HYPERION_BIN_DIR="/usr/local/bin"
+else
+    HYPERION_BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
+
 if [ -f "$HOME/.config/hyperion/hyperion.env" ]; then
+    HYPERION_CONF_DIR="$HOME/.config/hyperion"
+elif [ -f "/etc/hyperion/hyperion.env" ]; then
+    HYPERION_CONF_DIR="/etc/hyperion"
+else
+    HYPERION_CONF_DIR="$HOME/.config/hyperion"
+fi
+
+# Notify waiting hyperion-gate parent when launched inside a dedicated Windows Terminal stealth tab
+if [ -n "${HYPERION_GATE_SENTINEL:-}" ]; then
+    printf '%s\n' "$$" > "${HYPERION_GATE_SENTINEL}.started" 2>/dev/null || true
+    _hyperion_signal_gate_done() {
+        printf 'done\n' > "${HYPERION_GATE_SENTINEL}.done" 2>/dev/null || true
+    }
+    trap '_hyperion_signal_gate_done' EXIT HUP TERM
+fi
+
+if [ -f "$HYPERION_CONF_DIR/hyperion.env" ]; then
     set -a
     # shellcheck disable=SC1090
-    source "$HOME/.config/hyperion/hyperion.env"
+    source "$HYPERION_CONF_DIR/hyperion.env"
     set +a
 fi
 
+if [ -n "${HYPERION_CORE_MOUNT:-}" ] && [ -f "$HYPERION_CORE_MOUNT/hyperion.env" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$HYPERION_CORE_MOUNT/hyperion.env"
+    set +a
+fi
+
+# Avoid landing in slow Windows NTFS system/profile root (e.g. /mnt/c/Windows/System32) inherited from PowerShell
+_cwd_low=$(printf '%s' "$PWD" | tr '[:upper:]' '[:lower:]')
+if [[ "$_cwd_low" =~ ^/mnt/[a-z]/windows(/.*)?$ ]] || [[ "$_cwd_low" =~ ^/mnt/[a-z]/users(/[^/]+)?/?$ ]]; then
+    cd "$HOME" 2>/dev/null || true
+fi
+
 # Auto-skip heavy 60 FPS boot splash on headless SSH unless explicitly forced
-if [ "${HYPERION_BOOT_ENABLED:-1}" = "1" ] && [ -x "$HOME/.local/bin/hyperion-boot.py" ]; then
+if [ "${HYPERION_BOOT_ENABLED:-1}" = "1" ] && [ -x "$HYPERION_BIN_DIR/hyperion-boot.py" ]; then
     if [ -z "${SSH_TTY:-}" ] || [ "${HYPERION_BOOT_SSH:-0}" = "1" ]; then
-        python3 "$HOME/.local/bin/hyperion-boot.py"
+        python3 "$HYPERION_BIN_DIR/hyperion-boot.py"
     fi
 fi
 
 if command -v clip.exe >/dev/null 2>&1 || [ -x "/mnt/c/Windows/System32/clip.exe" ]; then
-    if [ -x "$HOME/.local/bin/tmux-clip" ]; then
-        COPY_CMD="$HOME/.local/bin/tmux-clip"
+    if [ -x "$HYPERION_BIN_DIR/tmux-clip" ]; then
+        COPY_CMD="$HYPERION_BIN_DIR/tmux-clip"
+    elif [ -x "/usr/local/bin/tmux-clip" ]; then
+        COPY_CMD="/usr/local/bin/tmux-clip"
     elif command -v clip.exe >/dev/null 2>&1; then
         COPY_CMD="clip.exe"
     else
@@ -49,7 +90,7 @@ COLS=$(tput cols 2>/dev/null || echo 150)
 LINES=$(tput lines 2>/dev/null || echo 40)
 
 SHELL_CMD="${SHELL:-/bin/bash}"
-NEW_SESS_ENV=(-e "HYPERION_SESSION_ID=$SESSION" -e "PATH=$HOME/.local/bin:$PATH")
+NEW_SESS_ENV=(-e "HYPERION_SESSION_ID=$SESSION" -e "PATH=$HOME/.local/bin:/usr/local/bin:$PATH")
 [ -n "${HYPERION_AUTH_SESSION:-}" ] && NEW_SESS_ENV+=(-e "HYPERION_AUTH_SESSION=$HYPERION_AUTH_SESSION")
 [ -n "${HYPERION_STEALTH_BYPASS:-}" ] && NEW_SESS_ENV+=(-e "HYPERION_STEALTH_BYPASS=$HYPERION_STEALTH_BYPASS")
 [ -n "${HYPERION_CORE_MOUNT:-}" ] && NEW_SESS_ENV+=(-e "HYPERION_CORE_MOUNT=$HYPERION_CORE_MOUNT")
@@ -77,7 +118,7 @@ fi
 "${TMUX_BIN[@]}" set-option -t "$SESSION" pane-border-style "fg=#21262D"
 "${TMUX_BIN[@]}" set-option -t "$SESSION" pane-active-border-style "fg=#30363D"
 
-HUD_CMD='sh -c '\''set -a; [ -f "$HOME/.config/hyperion/hyperion.env" ] && . "$HOME/.config/hyperion/hyperion.env"; [ -n "${HYPERION_CORE_MOUNT:-}" ] && [ -f "$HYPERION_CORE_MOUNT/hyperion.env" ] && . "$HYPERION_CORE_MOUNT/hyperion.env"; set +a; exec python3 "$HOME/.local/bin/hyperion-top.py"'\'''
+HUD_CMD="sh -c 'set -a; [ -f \"$HYPERION_CONF_DIR/hyperion.env\" ] && . \"$HYPERION_CONF_DIR/hyperion.env\"; [ -n \"\${HYPERION_CORE_MOUNT:-}\" ] && [ -f \"\$HYPERION_CORE_MOUNT/hyperion.env\" ] && . \"\$HYPERION_CORE_MOUNT/hyperion.env\"; set +a; exec python3 \"$HYPERION_BIN_DIR/hyperion-top.py\"'"
 TOP_PANE=$("${TMUX_BIN[@]}" split-window -t "$MAIN_PANE" -v -b -l 15 -P -F "#{pane_id}" "$HUD_CMD")
 "${TMUX_BIN[@]}" set-option -p -t "$TOP_PANE" @is_hud 1
 
@@ -97,9 +138,9 @@ TOP_PANE=$("${TMUX_BIN[@]}" split-window -t "$MAIN_PANE" -v -b -l 15 -P -F "#{pa
 "${TMUX_BIN[@]}" bind-key -T root WheelUpPane if-shell -t = -F "#{==:#{@is_hud},1}" "" "if-shell -F '#{||:#{pane_in_mode},#{mouse_any_flag}}' 'send-keys -M' 'copy-mode -e; send-keys -M'"
 "${TMUX_BIN[@]}" bind-key -T root WheelDownPane if-shell -t = -F "#{==:#{@is_hud},1}" "" "send-keys -M"
 "${TMUX_BIN[@]}" unbind-key -T root MouseDown3Pane
-"${TMUX_BIN[@]}" bind-key -T root MouseDown3Pane if-shell -t = -F "#{==:#{@is_hud},1}" "" "run-shell -b '$HOME/.local/bin/hyperion-paste.sh'"
+"${TMUX_BIN[@]}" bind-key -T root MouseDown3Pane if-shell -t = -F "#{==:#{@is_hud},1}" "" "run-shell -b '$HYPERION_BIN_DIR/hyperion-paste.sh'"
 "${TMUX_BIN[@]}" bind-key -n M-z if-shell -F "#{==:#{@is_hud},1}" "select-pane -D ; resize-pane -Z" "resize-pane -Z"
-"${TMUX_BIN[@]}" set-hook -t "$SESSION" pane-exited "run-shell 'if [ \$(tmux -L $TMUX_SOCK list-panes -s -t $SESSION -F \"#{?@is_hud,HUD,SHELL}\" | grep -c \"^SHELL\$\") -eq 0 ]; then [ -x \"\$HOME/.local/bin/hyperion-vault\" ] && \"\$HOME/.local/bin/hyperion-vault\" session-cleanup $SESSION >/dev/null 2>&1 || true; tmux -L $TMUX_SOCK kill-session -t $SESSION; fi'"
+"${TMUX_BIN[@]}" set-hook -t "$SESSION" pane-exited "run-shell 'if [ \$(tmux -L $TMUX_SOCK list-panes -s -t $SESSION -F \"#{?@is_hud,HUD,SHELL}\" | grep -c \"^SHELL\$\") -eq 0 ]; then [ -x \"$HYPERION_BIN_DIR/hyperion-vault\" ] && \"$HYPERION_BIN_DIR/hyperion-vault\" session-cleanup $SESSION >/dev/null 2>&1 || true; tmux -L $TMUX_SOCK kill-session -t $SESSION; fi'"
 
 "${TMUX_BIN[@]}" attach-session -t "$SESSION"
 RC=$?

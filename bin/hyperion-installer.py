@@ -889,7 +889,38 @@ def find_windows_terminal_settings(win_paths):
     return None
 
 
-def configure_windows_terminal(ui, repo_dir, win_paths, backup_dir, update_cb):
+NON_WSL_PROFILE_KEYWORDS = (
+    "powershell", "pwsh", "command prompt", "cmd", "azure", "cloud shell",
+    "developer command", "developer powershell", "git bash", "mingw", "msys", "cygwin", "anaconda",
+)
+
+
+def _is_non_wsl_profile(prof):
+    if not isinstance(prof, dict):
+        return True
+    pname = str(prof.get("name", "")).strip().lower()
+    src = str(prof.get("source", "")).strip().lower()
+    if "azure" in src or "powershell" in src or "visual studio" in src:
+        return True
+    return any(kw in pname for kw in NON_WSL_PROFILE_KEYWORDS)
+
+
+def _is_wsl_wt_profile(prof):
+    if not isinstance(prof, dict) or _is_non_wsl_profile(prof):
+        return False
+    src = str(prof.get("source", "")).strip().lower()
+    pname = str(prof.get("name", "")).strip().lower()
+    cmd = str(prof.get("commandline", "")).strip().lower()
+    if "wsl" in src or "canonical" in src:
+        return True
+    if pname == "wsl" or "wsl" in pname or any(d in pname for d in ("ubuntu", "debian", "kali", "arch", "cachyos", "fedora", "opensuse", "alpine")):
+        return True
+    if re.search(r"(?:^|[\\/\"'\s])wsl(?:\.exe)?(?:\s|$|\"|')", cmd):
+        return True
+    return False
+
+
+def configure_windows_terminal(ui, repo_dir, win_paths, backup_dir, update_cb, set_default_wsl=None):
     if not win_paths or not win_paths.get("user_wsl"):
         raise StepWarning("Windows user profile unreachable via WSL interop")
 
@@ -897,9 +928,12 @@ def configure_windows_terminal(ui, repo_dir, win_paths, backup_dir, update_cb):
     wall_win = win_paths["user_win"].rstrip("\\") + "\\Pictures\\Wallpaper\\Hyperion-BG.jpg"
     src_wall = repo_dir / "assets/Hyperion-BG.jpg"
 
-    update_cb("installing wallpaper...")
+    update_cb("backing up & installing wallpaper...")
     if not ui.dry_run and src_wall.exists():
         wall_wsl.parent.mkdir(parents=True, exist_ok=True)
+        if wall_wsl.is_file():
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(wall_wsl, backup_dir / "Hyperion-BG.jpg")
         shutil.copy2(src_wall, wall_wsl)
 
     wt_settings = find_windows_terminal_settings(win_paths)
@@ -917,12 +951,18 @@ def configure_windows_terminal(ui, repo_dir, win_paths, backup_dir, update_cb):
     except Exception as exc:
         raise StepWarning(f"could not parse settings.json ({exc}); wallpaper copied")
 
-    # Backup original settings.json
+    # Always back up original settings.json (preserve first original + capped recent snapshots)
     ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     if not ui.dry_run:
         backup_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(wt_settings, backup_dir / "windows-terminal.settings.json")
+        orig_bak = wt_settings.with_name("settings.json.hyperion-orig")
+        if not orig_bak.exists():
+            shutil.copy2(wt_settings, orig_bak)
         shutil.copy2(wt_settings, wt_settings.with_name(f"settings.json.hyperion-bak-{ts}"))
+        old_baks = sorted(wt_settings.parent.glob("settings.json.hyperion-bak-*"))
+        for stale in old_baks[:-5]:
+            stale.unlink(missing_ok=True)
 
     # Upsert Hyperion Carbon scheme
     schemes = current.setdefault("schemes", [])
@@ -935,10 +975,9 @@ def configure_windows_terminal(ui, repo_dir, win_paths, backup_dir, update_cb):
         if key in tpl and key not in current:
             current[key] = tpl[key]
 
-    # Scope Hyperion theme & wallpaper strictly to the WSL profile (never pollute PowerShell/CMD defaults)
+    # Clean any previously leaked Hyperion background from global defaults so PowerShell/CMD/Git Bash stay spotless
     profiles = current.setdefault("profiles", {})
     defaults = profiles.setdefault("defaults", {})
-    # Clean any previously leaked Hyperion background from global defaults
     if isinstance(defaults, dict) and "hyperion" in str(defaults.get("backgroundImage", "")).lower():
         defaults.pop("backgroundImage", None)
         defaults.pop("backgroundImageOpacity", None)
@@ -951,72 +990,83 @@ def configure_windows_terminal(ui, repo_dir, win_paths, backup_dir, update_cb):
     distro_raw = os.environ.get("WSL_DISTRO_NAME", "").strip()
     distro_low = distro_raw.lower()
     target_guid = wt_wsl_profile_guid(distro_raw).lower() if distro_raw else ""
-    target_profile = None
+    active_profile = None
 
     # Pass 1: Deterministic Windows Terminal WSL GUID match (immune to Store display-name changes)
     if target_guid:
         for prof in plist:
             if isinstance(prof, dict) and str(prof.get("guid", "")).strip().lower() == target_guid:
-                target_profile = prof
+                active_profile = prof
                 break
 
     # Pass 2: Exact distro name or explicit `-d <distro>` commandline match
-    if target_profile is None and distro_low:
+    if active_profile is None and distro_low:
         for prof in plist:
-            if not isinstance(prof, dict):
+            if not isinstance(prof, dict) or _is_non_wsl_profile(prof):
                 continue
             pname = str(prof.get("name", "")).strip().lower()
             cmdline = str(prof.get("commandline", "")).lower()
             if pname == distro_low or re.search(rf"(?:^|\s)(?:-d|--distribution)\s+[\"']?{re.escape(distro_low)}[\"']?(?:\s|$)", cmdline):
-                target_profile = prof
+                active_profile = prof
                 break
 
     # Pass 3: Normalized fuzzy match (e.g. 'Ubuntu-26.04' <-> 'Ubuntu 26.04.1 LTS', 'kali-linux' <-> 'Kali Linux')
-    if target_profile is None and distro_raw:
+    if active_profile is None and distro_raw:
         for prof in plist:
-            if not isinstance(prof, dict):
-                continue
-            pname = str(prof.get("name", "")).strip()
-            if _distro_fuzzy_match(pname, distro_raw):
-                target_profile = prof
+            if isinstance(prof, dict) and not _is_non_wsl_profile(prof) and _distro_fuzzy_match(str(prof.get("name", "")).strip(), distro_raw):
+                active_profile = prof
                 break
 
     # Pass 4: Auto-upsert active WSL distro profile (NEVER hijack an older distro like Ubuntu-24.04!)
-    if target_profile is None and distro_raw:
-        target_profile = {
+    if active_profile is None and distro_raw:
+        active_profile = {
             "guid": wt_wsl_profile_guid(distro_raw),
             "hidden": False,
             "name": distro_raw,
             "source": "Windows.Terminal.Wsl",
         }
-        plist.append(target_profile)
-    elif target_profile is None:
-        for prof in plist:
-            if not isinstance(prof, dict):
-                continue
-            src = str(prof.get("source", "")).lower()
-            pname = str(prof.get("name", "")).lower()
-            if "powershell" in pname or "command prompt" in pname or "cmd" == pname:
-                continue
-            if "wsl" in src or "canonical" in src or "ubuntu" in pname or "wsl" in pname:
-                target_profile = prof
-                break
+        plist.append(active_profile)
+
+    # Mode Stealth OFF: apply Hyperion Carbon + wallpaper to ALL WSL profiles (generic WSL + active distro + other distros)
+    # while keeping PowerShell, CMD, Azure Cloud Shell, Developer Prompt, and Git Bash 100% untouched!
+    wsl_targets = [p for p in plist if _is_wsl_wt_profile(p)]
+    if active_profile is not None and active_profile not in wsl_targets:
+        wsl_targets.append(active_profile)
 
     tpl_visual = dict(tpl["profiles"]["defaults"])
     tpl_visual["backgroundImage"] = wall_win
-    if target_profile is not None:
+    for prof in wsl_targets:
         for k, v in tpl_visual.items():
             if k == "font" and isinstance(v, dict):
-                font_cfg = target_profile.setdefault("font", {})
+                font_cfg = prof.setdefault("font", {})
                 if isinstance(font_cfg, dict):
                     font_cfg.update(v)
                 else:
-                    target_profile["font"] = dict(v)
+                    prof["font"] = dict(v)
             else:
-                target_profile[k] = v
-        wt_target_note = f"WSL profile '{target_profile.get('name', 'WSL')}' only (PowerShell untouched)"
+                prof[k] = v
+
+    # Smart defaultProfile update:
+    # - Always update if user opted in (set_default_wsl=True)
+    # - Automatically update if existing defaultProfile points to an older/stale WSL profile (e.g. Ubuntu-24.04 -> Ubuntu-26.04)
+    default_updated_note = ""
+    if active_profile is not None and active_profile.get("guid"):
+        active_guid = active_profile["guid"]
+        cur_def = str(current.get("defaultProfile", "")).strip().lower()
+        cur_def_is_wsl = any(
+            isinstance(p, dict) and str(p.get("guid", "")).strip().lower() == cur_def and _is_wsl_wt_profile(p)
+            for p in plist
+        )
+        if set_default_wsl is True or (set_default_wsl is None and cur_def_is_wsl and cur_def != active_guid.lower()):
+            current["defaultProfile"] = active_guid
+            default_updated_note = f"; defaultProfile -> {active_profile.get('name', distro_raw)}"
+
+    if wsl_targets:
+        names = ", ".join(str(p.get("name", "WSL")) for p in wsl_targets[:3])
+        extra = f" +{len(wsl_targets) - 3} more" if len(wsl_targets) > 3 else ""
+        wt_target_note = f"{len(wsl_targets)} WSL profile(s) [{names}{extra}] (non-WSL untouched{default_updated_note})"
     else:
-        wt_target_note = "scheme registered (no WSL profile matched; PowerShell untouched)"
+        wt_target_note = "scheme registered (no WSL profile matched; non-WSL untouched)"
 
     # Merge keybindings without duplicating existing keys/ids
     kb_key = "keybindings" if "keybindings" in current else ("actions" if "actions" in current else "keybindings")
@@ -1401,6 +1451,92 @@ def install_core_files(
     return detail
 
 
+def install_global_system_hooks(ui, repo_dir, wsl_env, existing_env, update_cb):
+    """Install root-owned /usr/local/bin + /etc/hyperion hooks for `wsl -u root` & multi-user (Stealth OFF only)."""
+    if existing_env.get("HYPERION_STEALTH") == "1":
+        raise StepSkipped("skipped in stealth mode (zero global /etc traces)")
+    if is_immutable_os():
+        raise StepSkipped("immutable OS (user-space only)")
+    is_root = getattr(os, "geteuid", lambda: 1000)() == 0
+    has_sudo = is_root or (bool(shutil.which("sudo")) and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0)
+    if not has_sudo:
+        raise StepSkipped("user-only install (re-run with sudo for root/multi-user hooks)")
+    if ui.dry_run:
+        return "would sync root-owned /usr/local/bin + /etc/hyperion & /root/.bashrc"
+
+    sudo = [] if is_root else ["sudo"]
+    update_cb("installing root-owned shared runtime (/usr/local/bin + /etc/hyperion)...")
+    skip_bins = {"hyperion-installer.py"}
+    if not wsl_env:
+        skip_bins.add("tmux-clip")
+
+    subprocess.run(sudo + ["mkdir", "-p", "/usr/local/bin", "/etc/hyperion"], check=False)
+    for f in sorted((repo_dir / "bin").iterdir()):
+        if f.is_file() and f.name not in skip_bins:
+            dst = f"/usr/local/bin/{f.name}"
+            subprocess.run(sudo + ["install", "-m", "755", "-o", "root", "-g", "root", str(f), dst], check=False)
+
+    for src_rel, dst_name in (
+        ("config/bashrc.hyperion.sh", "bashrc.sh"),
+        ("config/zshrc.hyperion.sh", "zshrc.sh"),
+        ("config/hws.sh", "hws.sh"),
+        ("config/starship.toml", "starship.toml"),
+        ("VERSION", "VERSION"),
+        ("assets/Hyperion-BG.jpg", "Hyperion-BG.jpg"),
+    ):
+        sp = repo_dir / src_rel
+        if sp.is_file():
+            subprocess.run(sudo + ["install", "-m", "644", "-o", "root", "-g", "root", str(sp), f"/etc/hyperion/{dst_name}"], check=False)
+
+    # Clean non-secret shared hyperion.env (no personal HYPERION_USER or /home paths -> root sees ROOT@HOST)
+    shared_env = (
+        "# Hyperion system-wide defaults (root-owned, Stealth OFF)\n"
+        "HYPERION_HUD_ENABLED=1\n"
+        "HYPERION_BOOT_ENABLED=1\n"
+        "HYPERION_WS_ENABLED=1\n"
+        "HYPERION_NET_PROBE=1\n"
+    )
+    subprocess.run(sudo + ["tee", "/etc/hyperion/hyperion.env"], input=shared_env, text=True, stdout=subprocess.DEVNULL, check=False)
+    subprocess.run(sudo + ["chmod", "644", "/etc/hyperion/hyperion.env"], check=False)
+
+    global_hook_py = r"""
+import sys
+from pathlib import Path
+S, E = "# >>> hyperion global >>>", "# <<< hyperion global <<<"
+block = [
+    S,
+    'if [[ $- == *i* ]] && [ -t 0 ] && [ -t 1 ] && [ ! -f "$HOME/.config/hyperion/bashrc.sh" ] && [ -f "/etc/hyperion/bashrc.sh" ]; then',
+    '    source "/etc/hyperion/bashrc.sh"',
+    'fi',
+    E,
+]
+for raw_p in sys.argv[1:]:
+    p = Path(raw_p)
+    if not p.parent.exists():
+        continue
+    lines = p.read_text(encoding="utf-8", errors="ignore").splitlines() if p.exists() else []
+    out, i = [], 0
+    while i < len(lines):
+        if lines[i].strip() == S:
+            i += 1
+            while i < len(lines) and lines[i].strip() != E:
+                i += 1
+            i += 1
+            continue
+        out.append(lines[i])
+        i += 1
+    while out and out[-1].strip() == "":
+        out.pop()
+    if out:
+        out.append("")
+    out.extend(block)
+    with open(p, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(out) + "\n")
+"""
+    subprocess.run(sudo + ["python3", "-c", global_hook_py, "/etc/bash.bashrc", "/root/.bashrc"], check=False)
+    return "root-owned /etc/hyperion + /etc/bash.bashrc & /root/.bashrc"
+
+
 def run_smoke_test(ui, repo_dir, wsl_env, update_cb):
     update_cb("verifying Python modules & binaries...")
     if ui.dry_run:
@@ -1514,6 +1650,7 @@ def main():
 
     configure_visual = not args.no_terminal
     install_font = not args.no_font
+    set_default_wsl = None
 
     interactive = (not args.quick) and sys.stdin.isatty()
     if interactive:
@@ -1525,6 +1662,12 @@ def main():
                 default=True,
             )
             install_font = configure_visual and (not args.no_font)
+            distro_now = os.environ.get("WSL_DISTRO_NAME", "").strip()
+            if configure_visual and distro_now:
+                set_default_wsl = ui.prompt_yes_no(
+                    f"Set '{distro_now}' as Windows Terminal default profile?",
+                    default=False,
+                )
         elif (not wsl_env) and install_font:
             install_font = ui.prompt_yes_no(
                 "Install JetBrainsMonoNL Nerd Font (~/.local/share/fonts)?",
@@ -1556,7 +1699,7 @@ def main():
         if wsl_env:
             ui.run_step(
                 "Windows Terminal",
-                lambda cb: configure_windows_terminal(ui, repo_dir, win_paths, backup_dir, cb),
+                lambda cb: configure_windows_terminal(ui, repo_dir, win_paths, backup_dir, cb, set_default_wsl=set_default_wsl),
             )
         else:
             ui.run_step(
@@ -1571,6 +1714,11 @@ def main():
             wsl_env, active_shell, os_info, pkg_mgr, backup_dir, cb,
         ),
     )
+    if wsl_env and existing_env.get("HYPERION_STEALTH") != "1":
+        ui.run_step(
+            "Multi-user & root hooks",
+            lambda cb: install_global_system_hooks(ui, repo_dir, wsl_env, existing_env, cb),
+        )
     ok = ok and ui.run_step(
         "Verification",
         lambda cb: run_smoke_test(ui, repo_dir, wsl_env, cb),
