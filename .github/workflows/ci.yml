@@ -90,16 +90,18 @@ jobs:
           print("OPSEC audit passed.")
           PYEOF
 
-      - name: Installer dry-run smoke test
+      - name: Installer dry-run smoke test (Bash, Zsh & Fish)
         run: |
           bash install.sh --dry-run --quick --no-font --no-terminal --user ci-runner
+          bash install.sh --dry-run --quick --no-font --no-terminal --target linux --shell fish --user ci-cachyos
+          bash install.sh --dry-run --quick --no-font --no-terminal --target linux --shell zsh --user ci-kali
 
   python-matrix:
     name: Python ${{ matrix.python-version }} Stdlib Matrix
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

@@ -18,11 +18,13 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 import zipfile
 from pathlib import Path
 
-DEFAULT_VERSION = "1.0.0"
+DEFAULT_VERSION = "1.1.0"
 VERSION = DEFAULT_VERSION
+WT_WSL_NAMESPACE = uuid.UUID("2bde4a90-d05f-401c-9492-e40884ead1d8")
 NERD_FONT_URL = (
     "https://github.com/ryanoasis/nerd-fonts/releases/latest/download/JetBrainsMono.zip"
 )
@@ -134,22 +136,75 @@ def detect_wsl_info():
     }
 
 
-def detect_os_pretty():
+def detect_os_info():
+    info = {"id": "linux", "version": "", "pretty": platform.system()}
     try:
         with open("/etc/os-release", encoding="utf-8") as f:
             for line in f:
-                if line.startswith("PRETTY_NAME="):
-                    return line.split("=", 1)[1].strip().strip('"')
+                s = line.strip()
+                if s.startswith("ID="):
+                    info["id"] = s.split("=", 1)[1].strip().strip('"').lower()
+                elif s.startswith("VERSION_ID="):
+                    info["version"] = s.split("=", 1)[1].strip().strip('"')
+                elif s.startswith("PRETTY_NAME="):
+                    info["pretty"] = s.split("=", 1)[1].strip().strip('"')
     except Exception:
         pass
-    return platform.system()
+    return info
+
+
+def detect_os_pretty():
+    return detect_os_info()["pretty"]
+
+
+def is_immutable_os():
+    return os.path.exists("/run/ostree-booted") or os.path.exists("/etc/NIXOS")
 
 
 def detect_pkg_manager():
-    for mgr in ("pacman", "apt-get", "dnf", "zypper", "apk"):
+    if is_immutable_os():
+        return None
+    for mgr in ("pacman", "apt-get", "dnf", "zypper", "apk", "xbps-install"):
         if shutil.which(mgr):
             return mgr
     return None
+
+
+def detect_active_shell(override="auto"):
+    if override in ("bash", "zsh", "fish"):
+        return override
+    raw = os.path.basename(os.environ.get("SHELL", "bash")).strip().lower()
+    if raw in ("fish", "zsh", "bash"):
+        return raw
+    return "bash"
+
+
+def wt_wsl_profile_guid(distro_name):
+    """Deterministic Windows Terminal WSL profile GUID (Microsoft official uuid5 UTF-16LE formula)."""
+    encoded = distro_name.encode("utf-16-le").decode("latin-1")
+    return "{" + str(uuid.uuid5(WT_WSL_NAMESPACE, encoded)) + "}"
+
+
+def _norm_distro_tokens(name):
+    s = re.sub(r"\blts\b", "", str(name or "").lower())
+    return [t for t in re.split(r"[^a-z0-9]+", s) if t]
+
+
+def _distro_fuzzy_match(profile_name, distro_name):
+    if not profile_name or not distro_name:
+        return False
+    pt = _norm_distro_tokens(profile_name)
+    dt = _norm_distro_tokens(distro_name)
+    if not pt or not dt:
+        return False
+    if pt == dt:
+        return True
+    # Match e.g. ["ubuntu", "26", "04"] vs ["ubuntu", "26", "04", "1"] or ["kali", "linux"] vs ["kali"]
+    if len(dt) >= 2 and pt[: len(dt)] == dt:
+        return True
+    if len(pt) >= 2 and dt[: len(pt)] == pt:
+        return True
+    return False
 
 
 def detect_terminal_name():
@@ -581,7 +636,7 @@ def collect_missing_packages(pkg_mgr, wsl_env):
         required.append("tmux")
     if not shutil.which("curl"):
         required.append("curl")
-    if not shutil.which("lsd"):
+    if not (shutil.which("eza") or shutil.which("lsd")):
         optional.append("lsd")
     if not (shutil.which("bat") or shutil.which("batcat")):
         optional.append("bat")
@@ -592,17 +647,27 @@ def collect_missing_packages(pkg_mgr, wsl_env):
         if pkg_mgr == "apk":
             optional.append("fuse3")
     if not wsl_env:
-        if not shutil.which("xclip") and not shutil.which("wl-copy"):
-            optional.extend(["xclip", "wl-clipboard"])
-    if pkg_mgr == "pacman" and not shutil.which("starship"):
-        required.append("starship")
-    elif pkg_mgr == "apk" and not shutil.which("starship"):
+        is_wayland = bool(os.environ.get("WAYLAND_DISPLAY")) or os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+        is_x11 = bool(os.environ.get("DISPLAY")) and not is_wayland
+        if is_wayland:
+            if not shutil.which("wl-copy"):
+                optional.append("wl-clipboard")
+        elif is_x11:
+            if not (shutil.which("xclip") or shutil.which("xsel")):
+                optional.append("xclip")
+        elif not (shutil.which("wl-copy") or shutil.which("xclip") or shutil.which("xsel")):
+            optional.extend(["wl-clipboard", "xclip"])
+    if pkg_mgr in ("pacman", "apk") and not shutil.which("starship"):
         required.append("starship")
     return required, optional
 
 
 def install_os_packages(ui, pkg_mgr, required, optional, update_cb):
     if not pkg_mgr:
+        if is_immutable_os():
+            if required:
+                raise StepWarning(f"immutable OS detected; install via host tool: {', '.join(required)}")
+            raise StepSkipped("immutable/user-space OS (core tools present)")
         if required:
             raise StepWarning(f"Unknown package manager; install manually: {', '.join(required)}")
         raise StepSkipped("core tools already present")
@@ -610,7 +675,13 @@ def install_os_packages(ui, pkg_mgr, required, optional, update_cb):
     if not required and not optional:
         raise StepSkipped("all packages already installed")
 
-    sudo = [] if getattr(os, "geteuid", lambda: 1000)() == 0 else (["sudo"] if shutil.which("sudo") else [])
+    is_root = getattr(os, "geteuid", lambda: 1000)() == 0
+    if not is_root and not shutil.which("sudo"):
+        if required:
+            raise StepWarning(f"no sudo available; install manually: {', '.join(required)}")
+        raise StepSkipped("user-space mode (no sudo)")
+
+    sudo = [] if is_root else ["sudo"]
     env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
 
     def run_pkg_install(pkgs, fatal=True):
@@ -619,6 +690,7 @@ def install_os_packages(ui, pkg_mgr, required, optional, update_cb):
         if pkg_mgr == "apt-get":
             cmd = sudo + ["apt-get", "install", "-y", "-qq"] + pkgs
         elif pkg_mgr == "pacman":
+            # Rolling-release safe (Arch/CachyOS): NEVER use pacman -Sy <pkg> partial upgrades
             cmd = sudo + ["pacman", "-S", "--needed", "--noconfirm"] + pkgs
         elif pkg_mgr == "dnf":
             cmd = sudo + ["dnf", "install", "-y", "-q"] + pkgs
@@ -626,6 +698,8 @@ def install_os_packages(ui, pkg_mgr, required, optional, update_cb):
             cmd = sudo + ["zypper", "--non-interactive", "install", "-y"] + pkgs
         elif pkg_mgr == "apk":
             cmd = sudo + ["apk", "add", "--no-cache"] + pkgs
+        elif pkg_mgr == "xbps-install":
+            cmd = sudo + ["xbps-install", "-y"] + pkgs
         else:
             return False
         rc = ui.run_cmd(cmd, check=fatal, env=env)
@@ -874,13 +948,49 @@ def configure_windows_terminal(ui, repo_dir, win_paths, backup_dir, update_cb):
         defaults.pop("colorScheme", None)
 
     plist = profiles.setdefault("list", [])
-    distro_name = os.environ.get("WSL_DISTRO_NAME", "").strip().lower()
+    distro_raw = os.environ.get("WSL_DISTRO_NAME", "").strip()
+    distro_low = distro_raw.lower()
+    target_guid = wt_wsl_profile_guid(distro_raw).lower() if distro_raw else ""
     target_profile = None
-    for prof in plist:
-        if isinstance(prof, dict) and distro_name and str(prof.get("name", "")).strip().lower() == distro_name:
-            target_profile = prof
-            break
-    if target_profile is None:
+
+    # Pass 1: Deterministic Windows Terminal WSL GUID match (immune to Store display-name changes)
+    if target_guid:
+        for prof in plist:
+            if isinstance(prof, dict) and str(prof.get("guid", "")).strip().lower() == target_guid:
+                target_profile = prof
+                break
+
+    # Pass 2: Exact distro name or explicit `-d <distro>` commandline match
+    if target_profile is None and distro_low:
+        for prof in plist:
+            if not isinstance(prof, dict):
+                continue
+            pname = str(prof.get("name", "")).strip().lower()
+            cmdline = str(prof.get("commandline", "")).lower()
+            if pname == distro_low or re.search(rf"(?:^|\s)(?:-d|--distribution)\s+[\"']?{re.escape(distro_low)}[\"']?(?:\s|$)", cmdline):
+                target_profile = prof
+                break
+
+    # Pass 3: Normalized fuzzy match (e.g. 'Ubuntu-26.04' <-> 'Ubuntu 26.04.1 LTS', 'kali-linux' <-> 'Kali Linux')
+    if target_profile is None and distro_raw:
+        for prof in plist:
+            if not isinstance(prof, dict):
+                continue
+            pname = str(prof.get("name", "")).strip()
+            if _distro_fuzzy_match(pname, distro_raw):
+                target_profile = prof
+                break
+
+    # Pass 4: Auto-upsert active WSL distro profile (NEVER hijack an older distro like Ubuntu-24.04!)
+    if target_profile is None and distro_raw:
+        target_profile = {
+            "guid": wt_wsl_profile_guid(distro_raw),
+            "hidden": False,
+            "name": distro_raw,
+            "source": "Windows.Terminal.Wsl",
+        }
+        plist.append(target_profile)
+    elif target_profile is None:
         for prof in plist:
             if not isinstance(prof, dict):
                 continue
@@ -1020,47 +1130,153 @@ palette = 13=#D2A8FF
 palette = 14=#76E3EA
 palette = 15=#F0F6FC
 """
-    update_cb("writing terminal color themes...")
+    konsole_theme = """[Background]
+Color=11,13,17
+[BackgroundIntense]
+Color=22,27,34
+[Color0]
+Color=22,27,34
+[Color0Intense]
+Color=72,79,88
+[Color1]
+Color=248,81,73
+[Color1Intense]
+Color=255,123,114
+[Color2]
+Color=63,185,80
+[Color2Intense]
+Color=86,211,100
+[Color3]
+Color=210,153,34
+[Color3Intense]
+Color=227,179,65
+[Color4]
+Color=108,182,255
+[Color4Intense]
+Color=150,208,255
+[Color5]
+Color=179,146,240
+[Color5Intense]
+Color=210,168,255
+[Color6]
+Color=57,197,207
+[Color6Intense]
+Color=118,227,234
+[Color7]
+Color=177,186,196
+[Color7Intense]
+Color=240,246,252
+[Foreground]
+Color=201,209,217
+[ForegroundIntense]
+Color=240,246,252
+[General]
+Description=Hyperion Carbon
+Opacity=1
+Wallpaper=
+WallpaperOpacity=0.28
+"""
+    wezterm_theme = """-- Hyperion Carbon — require in ~/.config/wezterm/wezterm.lua
+return {
+  foreground = '#C9D1D9',
+  background = '#0B0D11',
+  cursor_bg = '#E6EDF3',
+  cursor_border = '#E6EDF3',
+  selection_bg = '#21262D',
+  ansi = { '#161B22', '#F85149', '#3FB950', '#D29922', '#6CB6FF', '#B392F0', '#39C5CF', '#B1BAC4' },
+  brights = { '#484F58', '#FF7B72', '#56D364', '#E3B341', '#96D0FF', '#D2A8FF', '#76E3EA', '#F0F6FC' },
+}
+"""
+    foot_theme = """# Hyperion Carbon — include in ~/.config/foot/foot.ini:
+#   include=~/.config/hyperion/themes/foot-hyperion-carbon.ini
+[main]
+font=JetBrainsMonoNL Nerd Font Mono:size=10.5
+[colors]
+background=0b0d11
+foreground=c9d1d9
+regular0=161b22
+regular1=f85149
+regular2=3fb950
+regular3=d29922
+regular4=6cb6ff
+regular5=b392f0
+regular6=39c5cf
+regular7=b1bac4
+bright0=484f58
+bright1=ff7b72
+bright2=56d364
+bright3=e3b341
+bright4=96d0ff
+bright5=d2a8ff
+bright6=76e3ea
+bright7=f0f6fc
+"""
+    catalog = {
+        "kitty": ("kitty-hyperion-carbon.conf", kitty_theme),
+        "alacritty": ("alacritty-hyperion-carbon.toml", alacritty_theme),
+        "ghostty": ("ghostty-hyperion-carbon.conf", ghostty_theme),
+        "konsole": ("HyperionCarbon.colorscheme", konsole_theme),
+        "wezterm": ("wezterm-hyperion-carbon.lua", wezterm_theme),
+        "foot": ("foot-hyperion-carbon.ini", foot_theme),
+    }
+    detected = [t for t in catalog if shutil.which(t)]
+    selected = detected if detected else ["kitty", "alacritty", "ghostty", "konsole"]
+
+    update_cb("writing selective Linux terminal themes...")
     if not ui.dry_run:
         themes_dir.mkdir(parents=True, exist_ok=True)
-        for fname, body in (
-            ("kitty-hyperion-carbon.conf", kitty_theme),
-            ("alacritty-hyperion-carbon.toml", alacritty_theme),
-            ("ghostty-hyperion-carbon.conf", ghostty_theme),
-        ):
+        for term_key in selected:
+            fname, body = catalog[term_key]
             with open(themes_dir / fname, "w", encoding="utf-8", newline="\n") as f:
                 f.write(body)
+        # Also drop Konsole colorscheme into Konsole's native user dir if Konsole is installed
+        if "konsole" in detected:
+            konsole_dir = Path.home() / ".local/share/konsole"
+            konsole_dir.mkdir(parents=True, exist_ok=True)
+            with open(konsole_dir / "HyperionCarbon.colorscheme", "w", encoding="utf-8", newline="\n") as f:
+                f.write(konsole_theme)
         if src_wall.exists():
             shutil.copy2(src_wall, wall_dst)
 
-    detected = [t for t in ("kitty", "alacritty", "ghostty") if shutil.which(t)]
-    hint = f" ({', '.join(detected)} ready)" if detected else ""
-    return f"exported to ~/.config/hyperion/themes{hint}"
+    hint = f" ({', '.join(selected)})"
+    return f"exported selective themes{hint}"
 
 
-def install_core_files(ui, repo_dir, operator_name, device_name, platform_id, wsl_label, backup_dir, update_cb):
+def install_core_files(
+    ui, repo_dir, operator_name, device_name, platform_id, wsl_label,
+    wsl_env, active_shell, os_info, pkg_mgr, backup_dir, update_cb,
+):
     home = Path.home()
     local_bin = home / ".local/bin"
     conf_dir = home / ".config/hyperion"
-    starship_dst = home / ".config/starship.toml"
-    bashrc_path = home / ".bashrc"
+    starship_dst = conf_dir / "starship.toml"
     env_dst = conf_dir / "hyperion.env"
     ws_dst = conf_dir / "workspaces.conf"
     meta_dst = conf_dir / "install.meta"
+
+    shell_rc_map = {
+        "bash": home / ".bashrc",
+        "zsh": home / ".zshrc",
+        "fish": home / ".config/fish/conf.d/hyperion.fish",
+    }
+    shell_rc = shell_rc_map.get(active_shell, home / ".bashrc")
 
     update_cb("backing up existing shell configs...")
     backed_up = []
     if not ui.dry_run:
         backup_dir.mkdir(parents=True, exist_ok=True)
-        for src, name in ((bashrc_path, "bashrc"), (starship_dst, "starship.toml")):
-            if src.exists():
-                shutil.copy2(src, backup_dir / name)
-                backed_up.append(name)
+        if shell_rc.exists():
+            shutil.copy2(shell_rc, backup_dir / shell_rc.name)
+            backed_up.append(shell_rc.name)
 
-    update_cb("installing binaries to ~/.local/bin...")
+    update_cb(f"installing selective runtime ({'WSL' if wsl_env else 'Linux'} · {active_shell})...")
+    # Selective binary deployment: skip Windows clip.exe wrapper on Native Linux
+    skip_bins = {"hyperion-installer.py"}
+    if not wsl_env:
+        skip_bins.add("tmux-clip")
     bin_files = [
         p for p in sorted((repo_dir / "bin").iterdir())
-        if p.is_file() and p.name != "hyperion-installer.py"
+        if p.is_file() and p.name not in skip_bins
     ]
     if not ui.dry_run:
         local_bin.mkdir(parents=True, exist_ok=True)
@@ -1069,15 +1285,27 @@ def install_core_files(ui, repo_dir, operator_name, device_name, platform_id, ws
             dst = local_bin / f.name
             shutil.copy2(f, dst)
             os.chmod(dst, 0o755)
+        if not wsl_env and (local_bin / "tmux-clip").exists():
+            (local_bin / "tmux-clip").unlink(missing_ok=True)
+
         uninst = repo_dir / "uninstall.sh"
         if uninst.exists():
             dst_u = conf_dir / "uninstall.sh"
             shutil.copy2(uninst, dst_u)
             os.chmod(dst_u, 0o755)
 
+        # Zero-mutation Starship isolation: live inside ~/.config/hyperion/starship.toml (never overwrite distro config)
         shutil.copy2(repo_dir / "config/starship.toml", starship_dst)
         shutil.copy2(repo_dir / "config/hws.sh", conf_dir / "hws.sh")
-        shutil.copy2(repo_dir / "config/bashrc.hyperion.sh", conf_dir / "bashrc.sh")
+
+        # Selective shell adapter deployment (install ONLY the active shell's module)
+        if active_shell == "fish":
+            shutil.copy2(repo_dir / "config/hyperion.fish", conf_dir / "hyperion.fish")
+        elif active_shell == "zsh":
+            shutil.copy2(repo_dir / "config/zshrc.hyperion.sh", conf_dir / "zshrc.sh")
+        else:
+            shutil.copy2(repo_dir / "config/bashrc.hyperion.sh", conf_dir / "bashrc.sh")
+
         ver_file = repo_dir / "VERSION"
         if ver_file.is_file():
             shutil.copy2(ver_file, conf_dir / "VERSION")
@@ -1111,7 +1339,6 @@ def install_core_files(ui, repo_dir, operator_name, device_name, platform_id, ws
                         break
                 if not replaced:
                     raw_lines.insert(0, f"HYPERION_USER={format_env_value(operator_name)}")
-            # Ensure newer keys exist without overwriting existing ones
             defaults = {
                 "HYPERION_NET_PROBE": "1",
             }
@@ -1129,6 +1356,11 @@ def install_core_files(ui, repo_dir, operator_name, device_name, platform_id, ws
             "repo_dir": str(repo_dir),
             "platform": platform_id,
             "wsl_label": wsl_label,
+            "wsl_distro": os.environ.get("WSL_DISTRO_NAME", "").strip(),
+            "distro_id": os_info.get("id", "linux"),
+            "distro_name": os_info.get("pretty", "Linux"),
+            "shell": active_shell,
+            "pkg_manager": pkg_mgr or "",
             "device_name": device_name,
             "installed_at": datetime.datetime.now().isoformat(),
             "backup_dir": str(backup_dir),
@@ -1137,20 +1369,39 @@ def install_core_files(ui, repo_dir, operator_name, device_name, platform_id, ws
             json.dump(meta, f, indent=2)
             f.write("\n")
 
-    update_cb("wiring ~/.bashrc hook...")
-    patch_shell_rc(
-        bashrc_path,
-        '[ -f "$HOME/.config/hyperion/bashrc.sh" ] && source "$HOME/.config/hyperion/bashrc.sh"',
-        dry_run=ui.dry_run,
-    )
+    update_cb(f"wiring {active_shell} hook ({shell_rc.name})...")
+    if active_shell == "fish":
+        fish_loader = (
+            f"{HOOK_START}\n"
+            'if test -f "$HOME/.config/hyperion/hyperion.fish"\n'
+            '    source "$HOME/.config/hyperion/hyperion.fish"\n'
+            "end\n"
+            f"{HOOK_END}\n"
+        )
+        if not ui.dry_run:
+            shell_rc.parent.mkdir(parents=True, exist_ok=True)
+            with open(shell_rc, "w", encoding="utf-8", newline="\n") as f:
+                f.write(fish_loader)
+    elif active_shell == "zsh":
+        patch_shell_rc(
+            shell_rc,
+            '[ -f "$HOME/.config/hyperion/zshrc.sh" ] && source "$HOME/.config/hyperion/zshrc.sh"',
+            dry_run=ui.dry_run,
+        )
+    else:
+        patch_shell_rc(
+            shell_rc,
+            '[ -f "$HOME/.config/hyperion/bashrc.sh" ] && source "$HOME/.config/hyperion/bashrc.sh"',
+            dry_run=ui.dry_run,
+        )
 
-    detail = f"{len(bin_files)} binaries + configs"
+    detail = f"{len(bin_files)} binaries + {active_shell} module"
     if backed_up:
         detail += f" (backed up {', '.join(backed_up)})"
     return detail
 
 
-def run_smoke_test(ui, repo_dir, update_cb):
+def run_smoke_test(ui, repo_dir, wsl_env, update_cb):
     update_cb("verifying Python modules & binaries...")
     if ui.dry_run:
         return "dry-run checks passed"
@@ -1160,7 +1411,7 @@ def run_smoke_test(ui, repo_dir, update_cb):
         res = subprocess.run([sys.executable, "-m", "py_compile", str(target)], capture_output=True, text=True)
         if res.returncode != 0:
             raise InstallError(f"Syntax error in {script}: {res.stderr.strip()}")
-    if not os.access(local_bin / "tmux-clip", os.X_OK):
+    if wsl_env and not os.access(local_bin / "tmux-clip", os.X_OK):
         raise InstallError("tmux-clip was not installed as executable in ~/.local/bin/tmux-clip")
     if not shutil.which("tmux"):
         raise StepWarning("tmux not found on PATH; HUD will fall back to boot-only mode")
@@ -1178,6 +1429,12 @@ def parse_args():
         choices=("auto", "wsl3", "wsl2", "wsl1", "linux"),
         default="auto",
         help="Target environment profile (default: auto; WSL 3 is the primary WSL profile)",
+    )
+    p.add_argument(
+        "--shell",
+        choices=("auto", "bash", "zsh", "fish"),
+        default="auto",
+        help="Target login shell adapter to install (default: auto-detect from $SHELL)",
     )
     p.add_argument("--no-font", action="store_true", help="Skip Nerd Font installation")
     p.add_argument("--no-terminal", action="store_true", help="Skip terminal theme & wallpaper setup")
@@ -1222,11 +1479,13 @@ def main():
         wsl_label = f"WSL {major_num}"
         env_badge = f"WSL {major_num}" + (f" ({wsl_info['version']})" if wsl_info["version"] else "")
 
-    os_name = detect_os_pretty()
+    os_info = detect_os_info()
+    os_name = os_info["pretty"]
     pkg_mgr = detect_pkg_manager()
     term_name = detect_terminal_name()
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-    user_shell = os.path.basename(os.environ.get("SHELL", "bash"))
+    raw_shell = os.path.basename(os.environ.get("SHELL", "bash"))
+    active_shell = detect_active_shell(args.shell)
     win_paths = get_windows_paths() if wsl_env else None
     device_name = (
         (win_paths or {}).get("computer_name")
@@ -1240,13 +1499,13 @@ def main():
 
     ui.info_grid([
         ("Environment", env_display),
-        ("Runtime", f"Python {py_ver} · {user_shell} · {pkg_mgr or 'manual pkg'}"),
+        ("Runtime", f"Python {py_ver} · {active_shell} · {pkg_mgr or ('immutable' if is_immutable_os() else 'manual pkg')}"),
         ("Terminal", term_name),
     ])
 
-    if user_shell != "bash":
+    if raw_shell not in ("bash", "zsh", "fish"):
         print(
-            f"  {AMB}!{RST} {DIM}Detected login shell '{user_shell}'. Hyperion shell hooks currently target Bash (~/.bashrc).{RST}\n"
+            f"  {AMB}!{RST} {DIM}Detected login shell '{raw_shell}'. Installing {active_shell} hook adapter.{RST}\n"
         )
 
     # Minimalist, professional prompts
@@ -1307,11 +1566,14 @@ def main():
 
     ok = ok and ui.run_step(
         "Hyperion runtime & HWS",
-        lambda cb: install_core_files(ui, repo_dir, operator_name, device_name, platform_id, wsl_label, backup_dir, cb),
+        lambda cb: install_core_files(
+            ui, repo_dir, operator_name, device_name, platform_id, wsl_label,
+            wsl_env, active_shell, os_info, pkg_mgr, backup_dir, cb,
+        ),
     )
     ok = ok and ui.run_step(
         "Verification",
-        lambda cb: run_smoke_test(ui, repo_dir, cb),
+        lambda cb: run_smoke_test(ui, repo_dir, wsl_env, cb),
     )
 
     print()

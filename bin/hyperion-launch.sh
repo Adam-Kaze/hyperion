@@ -23,10 +23,18 @@ if command -v clip.exe >/dev/null 2>&1 || [ -x "/mnt/c/Windows/System32/clip.exe
     else
         COPY_CMD="/mnt/c/Windows/System32/clip.exe"
     fi
+elif [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null 2>&1; then
+    COPY_CMD="wl-copy"
+elif [ -n "${DISPLAY:-}" ] && command -v xclip >/dev/null 2>&1; then
+    COPY_CMD="xclip -in -selection clipboard"
+elif [ -n "${DISPLAY:-}" ] && command -v xsel >/dev/null 2>&1; then
+    COPY_CMD="xsel --clipboard --input"
 elif command -v wl-copy >/dev/null 2>&1; then
     COPY_CMD="wl-copy"
 elif command -v xclip >/dev/null 2>&1; then
     COPY_CMD="xclip -in -selection clipboard"
+elif command -v xsel >/dev/null 2>&1; then
+    COPY_CMD="xsel --clipboard --input"
 else
     COPY_CMD="cat >/dev/null"
 fi
@@ -48,7 +56,8 @@ NEW_SESS_ENV=(-e "HYPERION_SESSION_ID=$SESSION" -e "PATH=$HOME/.local/bin:$PATH"
 MAIN_PANE=$("${TMUX_BIN[@]}" new-session -d -P -F "#{pane_id}" -s "$SESSION" -x "$COLS" -y "$LINES" "${NEW_SESS_ENV[@]}" "$SHELL_CMD")
 
 "${TMUX_BIN[@]}" set-option -g default-terminal "tmux-256color"
-"${TMUX_BIN[@]}" set-option -ga terminal-overrides ",xterm-256color:Tc,ms-terminal:Tc"
+"${TMUX_BIN[@]}" set-option -ga terminal-overrides ",*:Tc,xterm-256color:Tc,ms-terminal:Tc"
+"${TMUX_BIN[@]}" set-option -as terminal-features ",*:RGB" 2>/dev/null || true
 "${TMUX_BIN[@]}" set-option -sg escape-time 10
 "${TMUX_BIN[@]}" set-option -t "$SESSION" default-command "$SHELL_CMD"
 "${TMUX_BIN[@]}" set-environment -t "$SESSION" HYPERION_SESSION_ID "$SESSION"
@@ -68,7 +77,7 @@ fi
 "${TMUX_BIN[@]}" set-option -t "$SESSION" pane-border-style "fg=#21262D"
 "${TMUX_BIN[@]}" set-option -t "$SESSION" pane-active-border-style "fg=#30363D"
 
-HUD_CMD='bash -c '\''set -a; [ -f "$HOME/.config/hyperion/hyperion.env" ] && source "$HOME/.config/hyperion/hyperion.env"; [ -n "${HYPERION_CORE_MOUNT:-}" ] && [ -f "$HYPERION_CORE_MOUNT/hyperion.env" ] && source "$HYPERION_CORE_MOUNT/hyperion.env"; set +a; exec python3 "$HOME/.local/bin/hyperion-top.py"'\'''
+HUD_CMD='sh -c '\''set -a; [ -f "$HOME/.config/hyperion/hyperion.env" ] && . "$HOME/.config/hyperion/hyperion.env"; [ -n "${HYPERION_CORE_MOUNT:-}" ] && [ -f "$HYPERION_CORE_MOUNT/hyperion.env" ] && . "$HYPERION_CORE_MOUNT/hyperion.env"; set +a; exec python3 "$HOME/.local/bin/hyperion-top.py"'\'''
 TOP_PANE=$("${TMUX_BIN[@]}" split-window -t "$MAIN_PANE" -v -b -l 15 -P -F "#{pane_id}" "$HUD_CMD")
 "${TMUX_BIN[@]}" set-option -p -t "$TOP_PANE" @is_hud 1
 

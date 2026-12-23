@@ -18,15 +18,20 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
-DEFAULT_VERSION = "1.0.0"
+DEFAULT_VERSION = "1.1.0"
 DEFAULT_REPO = "Adam-Kaze/hyperion"
+WT_WSL_NAMESPACE = uuid.UUID("2bde4a90-d05f-401c-9492-e40884ead1d8")
+HOOK_START = "# >>> hyperion initialize >>>"
+HOOK_END = "# <<< hyperion initialize <<<"
 HOME = Path.home()
 CONF_DIR = HOME / ".config/hyperion"
 ENV_FILE = CONF_DIR / "hyperion.env"
 WS_FILE = CONF_DIR / "workspaces.conf"
 META_FILE = CONF_DIR / "install.meta"
+UPDATE_STATE_FILE = CONF_DIR / "update-state.json"
 VER_FILE = CONF_DIR / "VERSION"
 LOCAL_BIN = HOME / ".local/bin"
 
@@ -65,11 +70,11 @@ RED = "\033[38;2;248;81;73m" if USE_COLOR else ""
 RST = "\033[0m" if USE_COLOR else ""
 
 HUD_RESPAWN_CMD = (
-    'bash -c \'unset HYPERION_USER HYPERION_HOST HYPERION_DEVICE HYPERION_TITLE HYPERION_SUBTITLE '
+    'sh -c \'unset HYPERION_USER HYPERION_HOST HYPERION_DEVICE HYPERION_TITLE HYPERION_SUBTITLE '
     'HYPERION_LAB_NAME HYPERION_NET_PROBE; '
-    'set -a; [ -f "$HOME/.config/hyperion/hyperion.env" ] && '
-    'source "$HOME/.config/hyperion/hyperion.env"; set +a; '
-    'exec python3 "$HOME/.local/bin/hyperion-top.py"\''
+    'set -a; [ -f "$HOME/.config/hyperion/hyperion.env" ] && . "$HOME/.config/hyperion/hyperion.env"; '
+    '[ -n "${HYPERION_CORE_MOUNT:-}" ] && [ -f "$HYPERION_CORE_MOUNT/hyperion.env" ] && . "$HYPERION_CORE_MOUNT/hyperion.env"; '
+    'set +a; exec python3 "$HOME/.local/bin/hyperion-top.py"\''
 )
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
@@ -483,22 +488,84 @@ def parse_opacity(raw):
     return round(val, 2)
 
 
-def _find_wsl_wt_profile(current):
-    profiles = current.get("profiles", {})
-    plist = profiles.get("list", []) if isinstance(profiles, dict) else []
-    distro = os.environ.get("WSL_DISTRO_NAME", "").strip().lower()
-    for prof in plist:
-        if isinstance(prof, dict) and distro and str(prof.get("name", "")).strip().lower() == distro:
-            return prof
-    for prof in plist:
-        if not isinstance(prof, dict):
-            continue
-        src = str(prof.get("source", "")).lower()
-        pname = str(prof.get("name", "")).lower()
-        if "powershell" in pname or "command prompt" in pname or pname == "cmd":
-            continue
-        if "wsl" in src or "canonical" in src or "ubuntu" in pname or "wsl" in pname:
-            return prof
+def wt_wsl_profile_guid(distro_name):
+    """Deterministic Windows Terminal WSL profile GUID (Microsoft official uuid5 UTF-16LE formula)."""
+    encoded = distro_name.encode("utf-16-le").decode("latin-1")
+    return "{" + str(uuid.uuid5(WT_WSL_NAMESPACE, encoded)) + "}"
+
+
+def _norm_distro_tokens(name):
+    s = re.sub(r"\blts\b", "", str(name or "").lower())
+    return [t for t in re.split(r"[^a-z0-9]+", s) if t]
+
+
+def _distro_fuzzy_match(profile_name, distro_name):
+    if not profile_name or not distro_name:
+        return False
+    pt = _norm_distro_tokens(profile_name)
+    dt = _norm_distro_tokens(distro_name)
+    if not pt or not dt:
+        return False
+    if pt == dt:
+        return True
+    if len(dt) >= 2 and pt[: len(dt)] == dt:
+        return True
+    if len(pt) >= 2 and dt[: len(pt)] == pt:
+        return True
+    return False
+
+
+def _find_wsl_wt_profile(current, create_if_missing=False):
+    profiles = current.setdefault("profiles", {}) if create_if_missing else current.get("profiles", {})
+    plist = profiles.setdefault("list", []) if create_if_missing else (profiles.get("list", []) if isinstance(profiles, dict) else [])
+    distro_raw = os.environ.get("WSL_DISTRO_NAME", "").strip()
+    distro_low = distro_raw.lower()
+    target_guid = wt_wsl_profile_guid(distro_raw).lower() if distro_raw else ""
+
+    # Pass 1: Deterministic Windows Terminal WSL GUID match
+    if target_guid:
+        for prof in plist:
+            if isinstance(prof, dict) and str(prof.get("guid", "")).strip().lower() == target_guid:
+                return prof
+
+    # Pass 2: Exact distro name or explicit `-d <distro>` commandline match
+    if distro_low:
+        for prof in plist:
+            if not isinstance(prof, dict):
+                continue
+            pname = str(prof.get("name", "")).strip().lower()
+            cmdline = str(prof.get("commandline", "")).lower()
+            if pname == distro_low or re.search(rf"(?:^|\s)(?:-d|--distribution)\s+[\"']?{re.escape(distro_low)}[\"']?(?:\s|$)", cmdline):
+                return prof
+
+    # Pass 3: Normalized fuzzy match (e.g. 'Ubuntu-26.04' <-> 'Ubuntu 26.04.1 LTS', 'kali-linux' <-> 'Kali Linux')
+    if distro_raw:
+        for prof in plist:
+            if isinstance(prof, dict) and _distro_fuzzy_match(str(prof.get("name", "")).strip(), distro_raw):
+                return prof
+
+    # Pass 4: Auto-upsert active WSL distro profile (NEVER hijack an older Ubuntu-24.04 profile!)
+    if create_if_missing and distro_raw:
+        new_prof = {
+            "guid": wt_wsl_profile_guid(distro_raw),
+            "hidden": False,
+            "name": distro_raw,
+            "source": "Windows.Terminal.Wsl",
+        }
+        plist.append(new_prof)
+        return new_prof
+
+    # Fallback only when WSL_DISTRO_NAME is unavailable
+    if not distro_raw:
+        for prof in plist:
+            if not isinstance(prof, dict):
+                continue
+            src = str(prof.get("source", "")).lower()
+            pname = str(prof.get("name", "")).lower()
+            if "powershell" in pname or "command prompt" in pname or pname == "cmd":
+                continue
+            if "wsl" in src or "canonical" in src or "ubuntu" in pname or "wsl" in pname:
+                return prof
     return None
 
 
@@ -545,7 +612,7 @@ def update_wt_background(settings_path, backup_dir, bg_win_path=None, opacity=No
             defaults.pop("backgroundImageStretchMode", None)
         if isinstance(defaults, dict) and defaults.get("colorScheme") == "Hyperion Carbon":
             defaults.pop("colorScheme", None)
-        target = _find_wsl_wt_profile(current)
+        target = _find_wsl_wt_profile(current, create_if_missing=True)
         if target is None:
             target = defaults
 
@@ -584,8 +651,19 @@ def strip_wt_background(settings_path, backup_dir):
     targets = []
     if isinstance(profiles.get("defaults"), dict):
         targets.append(profiles["defaults"])
+    # Clean ALL WSL/Linux profiles carrying Hyperion wallpaper or Hyperion Carbon (safe across multi-distro setups)
+    plist = profiles.get("list", []) if isinstance(profiles, dict) else []
+    for prof in plist:
+        if not isinstance(prof, dict):
+            continue
+        src = str(prof.get("source", "")).lower()
+        bg = str(prof.get("backgroundImage", "")).lower()
+        is_wsl_prof = "wsl" in src or "canonical" in src
+        has_hyperion = "hyperion" in bg or prof.get("colorScheme") == "Hyperion Carbon"
+        if is_wsl_prof or has_hyperion:
+            targets.append(prof)
     wsl_prof = _find_wsl_wt_profile(current)
-    if isinstance(wsl_prof, dict):
+    if isinstance(wsl_prof, dict) and wsl_prof not in targets:
         targets.append(wsl_prof)
 
     changed = False
@@ -677,18 +755,50 @@ def _update_linux_bg_themes(img_path=None, opacity=None, disable=False):
     if disable:
         patch_kv(kitty_file, {}, {"background_image", "background_tint"})
         patch_kv(ghostty_file, {}, {"background-image", "background-image-opacity"})
-        return
+    else:
+        k_upd, g_upd = {}, {}
+        if img_path is not None:
+            k_upd["background_image"] = f"background_image {img_path}"
+            g_upd["background-image"] = f"background-image = {img_path}"
+        if opacity is not None:
+            tint = round(max(0.0, min(1.0, 1.0 - opacity)), 2)
+            k_upd["background_tint"] = f"background_tint {tint}"
+            g_upd["background-image-opacity"] = f"background-image-opacity = {opacity}"
+        patch_kv(kitty_file, k_upd, set())
+        patch_kv(ghostty_file, g_upd, set())
 
-    k_upd, g_upd = {}, {}
-    if img_path is not None:
-        k_upd["background_image"] = f"background_image {img_path}"
-        g_upd["background-image"] = f"background-image = {img_path}"
-    if opacity is not None:
-        tint = round(max(0.0, min(1.0, 1.0 - opacity)), 2)
-        k_upd["background_tint"] = f"background_tint {tint}"
-        g_upd["background-image-opacity"] = f"background-image-opacity = {opacity}"
-    patch_kv(kitty_file, k_upd, set())
-    patch_kv(ghostty_file, g_upd, set())
+    # Update Konsole colorscheme wallpaper if present (KDE / CachyOS)
+    for k_scheme in (themes_dir / "HyperionCarbon.colorscheme", HOME / ".local/share/konsole/HyperionCarbon.colorscheme"):
+        if not k_scheme.is_file():
+            continue
+        lines = k_scheme.read_text(encoding="utf-8", errors="ignore").splitlines()
+        out = []
+        seen_w = seen_op = False
+        for ln in lines:
+            if ln.startswith("Wallpaper="):
+                out.append("Wallpaper=" if disable else (f"Wallpaper={img_path}" if img_path is not None else ln))
+                seen_w = True
+            elif ln.startswith("WallpaperOpacity="):
+                out.append(f"WallpaperOpacity={opacity}" if opacity is not None else ln)
+                seen_op = True
+            else:
+                out.append(ln)
+        if not seen_w and not disable and img_path is not None:
+            out.append(f"Wallpaper={img_path}")
+        if not seen_op and opacity is not None:
+            out.append(f"WallpaperOpacity={opacity}")
+        with open(k_scheme, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(out) + "\n")
+
+    # Best-effort live background reload for running Kitty instances
+    if shutil.which("kitty") and (os.environ.get("KITTY_WINDOW_ID") or os.environ.get("KITTY_LISTEN_ON")):
+        try:
+            if disable:
+                subprocess.run(["kitty", "@", "set-background-image", "none"], capture_output=True, timeout=2)
+            elif img_path is not None:
+                subprocess.run(["kitty", "@", "set-background-image", str(img_path)], capture_output=True, timeout=2)
+        except Exception:
+            pass
 
 
 def _resolve_image_path(raw_path):
@@ -1037,9 +1147,217 @@ def check_nerd_font(wsl_env):
     return False, "not detected (icons may render as boxes)"
 
 
+def detect_os_info():
+    info = {"id": "linux", "version": "", "pretty": platform.system()}
+    try:
+        with open("/etc/os-release", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if s.startswith("ID="):
+                    info["id"] = s.split("=", 1)[1].strip().strip('"').lower()
+                elif s.startswith("VERSION_ID="):
+                    info["version"] = s.split("=", 1)[1].strip().strip('"')
+                elif s.startswith("PRETTY_NAME="):
+                    info["pretty"] = s.split("=", 1)[1].strip().strip('"')
+    except Exception:
+        pass
+    return info
+
+
+def is_immutable_os():
+    return os.path.exists("/run/ostree-booted") or os.path.exists("/etc/NIXOS")
+
+
+def detect_pkg_manager():
+    if is_immutable_os():
+        return None
+    for mgr in ("pacman", "apt-get", "dnf", "zypper", "apk", "xbps-install"):
+        if shutil.which(mgr):
+            return mgr
+    return None
+
+
+def detect_active_shell():
+    raw = os.path.basename(os.environ.get("SHELL", "bash")).strip().lower()
+    if raw in ("fish", "zsh", "bash"):
+        return raw
+    return "bash"
+
+
+def detect_display_server(wsl_env):
+    if wsl_env:
+        return "wsl"
+    if os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland":
+        return "wayland"
+    if os.environ.get("DISPLAY"):
+        return "x11"
+    return "headless"
+
+
+def pkg_install_cmd_list(pkg_mgr, pkgs):
+    if not pkg_mgr or not pkgs:
+        return None
+    is_root = getattr(os, "geteuid", lambda: 1000)() == 0
+    sudo = [] if is_root else (["sudo"] if shutil.which("sudo") else [])
+    if pkg_mgr == "apt-get":
+        return sudo + ["apt-get", "install", "-y"] + pkgs
+    if pkg_mgr == "pacman":
+        # Rolling-release safe (Arch/CachyOS): never partial-upgrade with -Sy
+        return sudo + ["pacman", "-S", "--needed", "--noconfirm"] + pkgs
+    if pkg_mgr == "dnf":
+        return sudo + ["dnf", "install", "-y"] + pkgs
+    if pkg_mgr == "zypper":
+        return sudo + ["zypper", "--non-interactive", "install", "-y"] + pkgs
+    if pkg_mgr == "apk":
+        return sudo + ["apk", "add", "--no-cache"] + pkgs
+    if pkg_mgr == "xbps-install":
+        return sudo + ["xbps-install", "-y"] + pkgs
+    return None
+
+
+def pkg_install_hint(pkg_mgr, pkgs):
+    cmd = pkg_install_cmd_list(pkg_mgr, pkgs)
+    if not cmd:
+        return f"install manually: {' '.join(pkgs)}"
+    return " ".join(cmd)
+
+
+def patch_shell_rc(rc_path, source_line):
+    """Safely insert/replace delimited Hyperion block without truncating user config."""
+    content = rc_path.read_text(encoding="utf-8", errors="ignore") if rc_path.exists() else ""
+    lines = content.splitlines()
+    new_lines = []
+    i = 0
+    while i < len(lines):
+        s = lines[i].strip()
+        if s == HOOK_START:
+            i += 1
+            while i < len(lines) and lines[i].strip() != HOOK_END:
+                i += 1
+            if i < len(lines) and lines[i].strip() == HOOK_END:
+                i += 1
+            continue
+        if s in ("# === HYPERION WORKSTATION ===", "# === HYPERION PERSISTENT HUD ==="):
+            i += 1
+            if i < len(lines) and (".config/hyperion/bashrc.sh" in lines[i] or ".config/hyperion/zshrc.sh" in lines[i]):
+                i += 1
+            continue
+        new_lines.append(lines[i])
+        i += 1
+    while new_lines and new_lines[-1].strip() == "":
+        new_lines.pop()
+    if new_lines:
+        new_lines.append("")
+    new_lines.extend([HOOK_START, source_line, HOOK_END])
+    rc_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(rc_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(new_lines) + "\n")
+
+
+def _shell_hook_status(active_shell):
+    if active_shell == "fish":
+        rc = HOME / ".config/fish/conf.d/hyperion.fish"
+        adapter = CONF_DIR / "hyperion.fish"
+        ok = rc.is_file() and "hyperion.fish" in rc.read_text(encoding="utf-8", errors="ignore") and adapter.is_file()
+        return ok, rc, adapter
+    if active_shell == "zsh":
+        rc = HOME / ".zshrc"
+        adapter = CONF_DIR / "zshrc.sh"
+        ok = rc.is_file() and (
+            HOOK_START in rc.read_text(encoding="utf-8", errors="ignore")
+            or ".config/hyperion/zshrc.sh" in rc.read_text(encoding="utf-8", errors="ignore")
+        ) and adapter.is_file()
+        return ok, rc, adapter
+    rc = HOME / ".bashrc"
+    adapter = CONF_DIR / "bashrc.sh"
+    ok = rc.is_file() and (
+        HOOK_START in rc.read_text(encoding="utf-8", errors="ignore")
+        or ".config/hyperion/bashrc.sh" in rc.read_text(encoding="utf-8", errors="ignore")
+    ) and adapter.is_file()
+    return ok, rc, adapter
+
+
+def _collect_live_deps(wsl_env, display_srv, pkg_mgr):
+    req_missing = []
+    opt_missing = []
+    if not shutil.which("tmux"):
+        req_missing.append("tmux")
+    if not shutil.which("curl"):
+        req_missing.append("curl")
+    if not (shutil.which("starship") or (LOCAL_BIN / "starship").is_file()):
+        req_missing.append("starship")
+    if not (shutil.which("eza") or shutil.which("lsd")):
+        opt_missing.append("lsd")
+    if not (shutil.which("bat") or shutil.which("batcat")):
+        opt_missing.append("bat")
+    if not shutil.which("tree"):
+        opt_missing.append("tree")
+    if not shutil.which("gocryptfs"):
+        opt_missing.append("gocryptfs")
+        if pkg_mgr == "apk":
+            opt_missing.append("fuse3")
+    if not wsl_env:
+        if display_srv == "wayland" and not shutil.which("wl-copy"):
+            opt_missing.append("wl-clipboard")
+        elif display_srv == "x11" and not (shutil.which("xclip") or shutil.which("xsel")):
+            opt_missing.append("xclip")
+    return req_missing, opt_missing
+
+
+def _sync_linux_themes_from_update():
+    """Ensure selective Linux terminal themes exist for detected native Linux terminals."""
+    themes_dir = CONF_DIR / "themes"
+    themes_dir.mkdir(parents=True, exist_ok=True)
+    detected = [t for t in ("kitty", "alacritty", "ghostty", "konsole", "wezterm", "foot") if shutil.which(t)]
+    if not detected:
+        return []
+    added = []
+    expected_files = {
+        "kitty": "kitty-hyperion-carbon.conf",
+        "alacritty": "alacritty-hyperion-carbon.toml",
+        "ghostty": "ghostty-hyperion-carbon.conf",
+        "konsole": "HyperionCarbon.colorscheme",
+        "wezterm": "wezterm-hyperion-carbon.lua",
+        "foot": "foot-hyperion-carbon.ini",
+    }
+    missing_terms = [t for t in detected if not (themes_dir / expected_files[t]).is_file()]
+    if "konsole" in detected and not (HOME / ".local/share/konsole/HyperionCarbon.colorscheme").is_file():
+        if "konsole" not in missing_terms:
+            missing_terms.append("konsole")
+    if not missing_terms:
+        return []
+    # Delegate clean template rendering to installer if local repo exists, else write Konsole/basic theme directly
+    meta = {}
+    if META_FILE.exists():
+        try:
+            meta = json.loads(META_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+    repo_dir = Path(meta.get("repo_dir", "")) if meta.get("repo_dir") else None
+    if repo_dir and (repo_dir / "bin/hyperion-installer.py").is_file():
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("_hyp_inst", str(repo_dir / "bin/hyperion-installer.py"))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+
+            class _SilentUI:
+                dry_run = False
+
+            mod.export_linux_terminal_themes(_SilentUI(), CONF_DIR, repo_dir, lambda *_: None)
+            return missing_terms
+        except Exception:
+            pass
+    return added
+
+
 def cmd_doctor():
     wsl_info = detect_wsl_info()
     wsl_env = wsl_info["is_wsl"]
+    os_info = detect_os_info()
+    active_shell = detect_active_shell()
+    display_srv = detect_display_server(wsl_env)
+    pkg_mgr = detect_pkg_manager()
     env_map = parse_env_file(ENV_FILE)
     cols, rows = shutil.get_terminal_size((80, 24))
 
@@ -1059,13 +1377,12 @@ def cmd_doctor():
             issues += 1
         print(f"  {icon} {SLV}{name:<22}{RST} {DIM}{detail}{RST}")
 
-    # 0. Platform & WSL generation
-    plat_detail = wsl_info["label"]
+    # 0. OS, Platform, Shell & Package Manager
+    plat_detail = f"{os_info['pretty']} · {wsl_info['label']}"
     if wsl_env and wsl_info["major"] == 3:
-        plat_detail += " · primary target"
-    elif wsl_env:
-        plat_detail += " · compatible mode"
-    report("ok", "Platform", plat_detail)
+        plat_detail += " · primary"
+    report("ok", "OS & Platform", plat_detail)
+    report("ok", "Shell & PkgMgr", f"{active_shell} · {pkg_mgr or ('immutable' if is_immutable_os() else 'manual')} · {display_srv}")
     if wsl_env and wsl_info["major"] >= 3:
         report("ok" if wsl_info["has_wslc"] else "warn", "WSL 3 Containers", "wslc available" if wsl_info["has_wslc"] else "wslc.exe not on PATH")
 
@@ -1074,12 +1391,14 @@ def cmd_doctor():
     report("ok" if sys.version_info >= (3, 8) else "err", "Python", f"v{py_v} ({sys.executable})")
 
     # 2. Core binaries
-    for tool, required in (("tmux", True), ("starship", True), ("lsd", False), ("tree", False)):
-        path = shutil.which(tool)
+    for tool, required in (("tmux", True), ("starship", True), ("tree", False)):
+        path = shutil.which(tool) or (str(LOCAL_BIN / tool) if (LOCAL_BIN / tool).is_file() else None)
         if path:
             report("ok", tool, path)
         else:
             report("err" if required else "warn", tool, "missing")
+    ls_bin = shutil.which("eza") or shutil.which("lsd")
+    report("ok" if ls_bin else "warn", "eza / lsd", ls_bin or "missing (optional; using standard ls)")
     bat_bin = shutil.which("bat") or shutil.which("batcat")
     report("ok" if bat_bin else "warn", "bat", bat_bin or "missing (optional)")
 
@@ -1091,12 +1410,20 @@ def cmd_doctor():
         if clip and wrapper_ok:
             report("ok", f"Clipboard (WSL {wsl_info['major']})", f"{wrapper} (UTF-16) -> {clip}")
         elif clip:
-            report("warn", f"Clipboard (WSL {wsl_info['major']})", f"{clip} (tmux-clip UTF-16 wrapper missing; run ./install.sh)")
+            report("warn", f"Clipboard (WSL {wsl_info['major']})", f"{clip} (tmux-clip missing; run: hyperion update)")
         else:
             report("warn", f"Clipboard (WSL {wsl_info['major']})", "clip.exe unavailable")
     else:
-        clip = shutil.which("wl-copy") or shutil.which("xclip")
-        report("ok" if clip else "warn", "Clipboard (Linux)", clip or "install wl-clipboard or xclip")
+        if display_srv == "wayland":
+            clip = shutil.which("wl-copy")
+            hint = "install wl-clipboard"
+        elif display_srv == "x11":
+            clip = shutil.which("xclip") or shutil.which("xsel")
+            hint = "install xclip or xsel"
+        else:
+            clip = shutil.which("wl-copy") or shutil.which("xclip") or shutil.which("xsel")
+            hint = "headless / optional"
+        report("ok" if clip else "warn", f"Clipboard ({display_srv})", clip or hint)
 
     # 4. Terminal & Color
     cterm = os.environ.get("COLORTERM", "")
@@ -1107,13 +1434,11 @@ def cmd_doctor():
     f_ok, f_msg = check_nerd_font(wsl_env)
     report("ok" if f_ok else "warn", "Nerd Font", f_msg)
 
-    # 6. Shell hook & config
-    bashrc = HOME / ".bashrc"
-    hook_ok = bashrc.exists() and (
-        "# >>> hyperion initialize >>>" in bashrc.read_text(encoding="utf-8", errors="ignore")
-        or ".config/hyperion/bashrc.sh" in bashrc.read_text(encoding="utf-8", errors="ignore")
-    )
-    report("ok" if hook_ok else "err", "Shell hook (~/.bashrc)", "wired" if hook_ok else "missing — run ./install.sh")
+    # 6. Shell hook & isolated configs
+    hook_ok, rc_path, _ = _shell_hook_status(active_shell)
+    report("ok" if hook_ok else "err", f"Shell hook ({rc_path.name})", "wired" if hook_ok else "missing — run: hyperion update")
+    star_iso = CONF_DIR / "starship.toml"
+    report("ok" if star_iso.is_file() else "warn", "Starship (isolated)", str(star_iso) if star_iso.is_file() else "missing — run: hyperion update")
     report("ok" if ENV_FILE.exists() else "warn", "hyperion.env", str(ENV_FILE) if ENV_FILE.exists() else "missing")
 
     # 7. Ollama
@@ -1162,7 +1487,7 @@ def cmd_doctor():
         if remote and remote.get("version"):
             rv = remote["version"]
             if parse_semver(rv) > parse_semver(VERSION):
-                report("warn", "Version", f"v{VERSION} -> v{rv} available (run: hyperion update)")
+                report("warn", "Version", f"v{VERSION} -> v{rv} available (run: hyperion update && hyperion upgrade -y)")
             else:
                 report("ok", "Version", f"v{VERSION} (up to date · {repo_slug})")
         else:
@@ -1174,7 +1499,7 @@ def cmd_doctor():
     if issues == 0:
         print(f"  {GRN}All critical checks passed.{RST}\n")
         return 0
-    print(f"  {RED}{issues} critical issue(s) found.{RST}\n")
+    print(f"  {RED}{issues} critical issue(s) found.{RST} {DIM}Run 'hyperion update' to auto-repair.{RST}\n")
     return 1
 
 
@@ -1267,24 +1592,440 @@ def _download_tarball(url, dest_path):
         sys.stdout.flush()
 
 
+def _probe_upstream_state(repo_slug, repo_dir, has_git_repo, timeout=8):
+    """Fetch/probe upstream GitHub repository state (read-only; never pulls or modifies files)."""
+    state = {
+        "checked_at": datetime.datetime.now().isoformat(),
+        "repo_slug": repo_slug,
+        "local_version": VERSION,
+        "remote_version": "",
+        "has_newer_ver": False,
+        "commits_behind": 0,
+        "recent_commits": [],
+        "source": "git" if has_git_repo else "github",
+        "tarball_url": "",
+        "html_url": f"https://github.com/{repo_slug}",
+        "offline": False,
+        "error": "",
+    }
+    remote = fetch_github_latest(repo_slug, timeout=timeout)
+    if remote:
+        state["remote_version"] = remote.get("version", "")
+        state["tarball_url"] = remote.get("tarball_url", "")
+        state["html_url"] = remote.get("html_url", state["html_url"])
+        state["has_newer_ver"] = bool(
+            state["remote_version"] and parse_semver(state["remote_version"]) > parse_semver(VERSION)
+        )
+
+    if has_git_repo:
+        fetch_res = subprocess.run(
+            ["git", "-C", str(repo_dir), "fetch", "--tags", "--quiet"],
+            capture_output=True, text=True,
+        )
+        if fetch_res.returncode != 0:
+            state["error"] = fetch_res.stderr.strip() or "git fetch failed"
+            if not remote:
+                state["offline"] = True
+        else:
+            cnt = subprocess.run(
+                ["git", "-C", str(repo_dir), "rev-list", "--count", "HEAD..@{u}"],
+                capture_output=True, text=True,
+            )
+            if cnt.returncode == 0 and cnt.stdout.strip().isdigit():
+                state["commits_behind"] = int(cnt.stdout.strip())
+            if state["commits_behind"] > 0:
+                lg = subprocess.run(
+                    ["git", "-C", str(repo_dir), "log", "--oneline", "-n", "6", "HEAD..@{u}"],
+                    capture_output=True, text=True,
+                )
+                if lg.returncode == 0:
+                    state["recent_commits"] = [ln.strip() for ln in lg.stdout.splitlines() if ln.strip()]
+    elif not remote:
+        state["offline"] = True
+        state["error"] = "unable to reach GitHub"
+
+    state["update_available"] = bool(state["has_newer_ver"] or state["commits_behind"] > 0)
+    return state
+
+
+def _save_update_state(state):
+    try:
+        CONF_DIR.mkdir(parents=True, exist_ok=True)
+        with open(UPDATE_STATE_FILE, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(state, f, indent=2)
+            f.write("\n")
+    except Exception:
+        pass
+
+
+def _load_update_state(max_age_sec=900):
+    if not UPDATE_STATE_FILE.is_file():
+        return None
+    try:
+        data = json.loads(UPDATE_STATE_FILE.read_text(encoding="utf-8"))
+        ts_raw = data.get("checked_at", "")
+        if ts_raw:
+            age = (datetime.datetime.now() - datetime.datetime.fromisoformat(ts_raw)).total_seconds()
+            if age <= max_age_sec:
+                return data
+    except Exception:
+        pass
+    return None
+
+
 def cmd_update(args):
+    """apt-style update: re-scan distro/env, self-repair local config/runtime, and check GitHub without upgrading."""
     if any(a in ("-h", "--help", "help") for a in args):
         print(
-            "Usage: hyperion update [--check] [--full] [--no-pull] [--force]\n"
-            "  --check    Check GitHub for newer releases/commits without modifying files\n"
-            "  --full     Also re-run Nerd Font & terminal theme setup steps\n"
-            "  --no-pull  Re-apply local repository files without pulling from GitHub\n"
-            "  --force    Update even if already on the latest version or repo has local edits"
+            "Usage: hyperion update [--offline] [--check] [--fix-deps] [--full]\n"
+            "  Re-scans your OS/distro, shell, dependencies & terminal config, self-repairs any drift\n"
+            "  (e.g. Ubuntu 24.04 -> 26.04, Ubuntu -> Kali/CachyOS, bash -> fish/zsh), and checks\n"
+            "  GitHub for newer releases without modifying remote code.\n\n"
+            "  --offline   Skip GitHub upstream check (run local scan & self-repair only)\n"
+            "  --check     Read-only audit (report drift & updates without applying repairs)\n"
+            "  --fix-deps  Install missing required OS dependencies via your distro package manager\n"
+            "  --full      Force re-sync of terminal theme/profile for the active distro\n\n"
+            "  To install detected repository updates, run: hyperion upgrade [-y]"
         )
         return 0
 
+    offline = "--offline" in args or "--no-pull" in args
     check_only = "--check" in args or "-c" in args
+    fix_deps = "--fix-deps" in args
     full_mode = "--full" in args
-    no_pull = "--no-pull" in args
-    force = "--force" in args
 
     env_map = parse_env_file(ENV_FILE)
     repo_slug = get_repo_slug(env_map)
+    stealth_on = env_map.get("HYPERION_STEALTH", "0") == "1"
+
+    meta = {}
+    if META_FILE.exists():
+        try:
+            meta = json.loads(META_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+    repo_dir = Path(meta.get("repo_dir", "")) if meta.get("repo_dir") else None
+    has_local_repo = bool(repo_dir and (repo_dir / "install.sh").is_file())
+    has_git_repo = bool(has_local_repo and (repo_dir / ".git").exists())
+
+    # ── Phase 1: Live Environment & Distro Re-Scan ───────────────────────────
+    wsl_info = detect_wsl_info()
+    wsl_env = wsl_info["is_wsl"]
+    os_info = detect_os_info()
+    active_shell = detect_active_shell()
+    display_srv = detect_display_server(wsl_env)
+    pkg_mgr = detect_pkg_manager()
+    wsl_distro = os.environ.get("WSL_DISTRO_NAME", "").strip()
+    platform_id = f"wsl{wsl_info['major']}" if wsl_env else "linux"
+    live_device = socket.gethostname().strip().upper() or "WORKSTATION"
+
+    print(f"\n{WHT}HYPERION UPDATE{RST}  {DIM}v{VERSION} · environment sync & upstream check{RST}")
+    print(f"{BDR}{'─' * 66}{RST}")
+    print(f"  {DIM}Environment  :{RST} {SLV}{os_info['pretty']}{RST} {DIM}({wsl_info['label']} · {active_shell} · {pkg_mgr or ('immutable' if is_immutable_os() else 'manual')}){RST}")
+
+    drifts = []
+    old_distro = meta.get("distro_name", "")
+    old_shell = meta.get("shell", "")
+    old_plat = meta.get("platform", "")
+    old_wsl_d = meta.get("wsl_distro", "")
+    old_pkg = meta.get("pkg_manager", "")
+    if old_distro and old_distro != os_info["pretty"]:
+        drifts.append(("Distro changed", f"{old_distro} -> {os_info['pretty']}"))
+    if old_wsl_d and wsl_distro and old_wsl_d != wsl_distro:
+        drifts.append(("WSL distro", f"{old_wsl_d} -> {wsl_distro}"))
+    if old_plat and old_plat != platform_id:
+        drifts.append(("Platform", f"{old_plat} -> {platform_id}"))
+    if old_shell and old_shell != active_shell:
+        drifts.append(("Shell changed", f"{old_shell} -> {active_shell}"))
+    if old_pkg and pkg_mgr and old_pkg != pkg_mgr:
+        drifts.append(("Pkg manager", f"{old_pkg} -> {pkg_mgr}"))
+
+    if drifts:
+        print(f"\n  {AMB}Environment Drift Detected:{RST}")
+        for label, change in drifts:
+            print(f"    {AMB}!{RST} {SLV}{label:<16}{RST} {WHT}{change}{RST}")
+
+    # ── Phase 2: Local Health Audit & Self-Repair ────────────────────────────
+    repairs = []
+    warnings = []
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_dir = CONF_DIR / "backups" / ts
+
+    # 2a. Binaries, executable bits, CRLF sanitization, selective tmux-clip
+    expected_bins = [
+        "hyperion", "hyperion-boot.py", "hyperion-gate",
+        "hyperion-launch.sh", "hyperion-paste.sh", "hyperion-reload",
+        "hyperion-top.py", "hyperion-vault",
+    ]
+    if wsl_env:
+        expected_bins.append("tmux-clip")
+
+    for bname in expected_bins:
+        dst = LOCAL_BIN / bname
+        if not dst.is_file():
+            src = (repo_dir / "bin" / bname) if has_local_repo else None
+            if src and src.is_file():
+                if not check_only:
+                    LOCAL_BIN.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+                    os.chmod(dst, 0o755)
+                repairs.append(f"Restored missing binary {bname}")
+            else:
+                warnings.append(f"Missing binary {dst} (run: hyperion upgrade --force)")
+            continue
+        # Fix executable permission or stray CRLF on scripts
+        raw_bytes = dst.read_bytes()
+        needs_lf = b"\r\n" in raw_bytes
+        needs_exec = not os.access(dst, os.X_OK)
+        if needs_lf or needs_exec:
+            if not check_only:
+                if needs_lf:
+                    dst.write_bytes(raw_bytes.replace(b"\r\n", b"\n"))
+                os.chmod(dst, 0o755)
+            repairs.append(f"Repaired {'LF/' if needs_lf else ''}{'chmod +x ' if needs_exec else ''}{bname}".strip())
+
+    # Prune stale Windows-only tmux-clip if migrated from WSL to Native Linux
+    if not wsl_env and (LOCAL_BIN / "tmux-clip").is_file():
+        if not check_only:
+            (LOCAL_BIN / "tmux-clip").unlink(missing_ok=True)
+        repairs.append("Removed stale WSL-only tmux-clip on Native Linux")
+
+    # 2b. Isolated Starship config (~/.config/hyperion/starship.toml)
+    star_iso = CONF_DIR / "starship.toml"
+    if not star_iso.is_file():
+        if has_local_repo and (repo_dir / "config/starship.toml").is_file():
+            if not check_only:
+                CONF_DIR.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(repo_dir / "config/starship.toml", star_iso)
+            repairs.append("Restored isolated ~/.config/hyperion/starship.toml")
+        elif (HOME / ".config/starship.toml").is_file() and "HYPERION_PROMPT_USER" in (HOME / ".config/starship.toml").read_text(encoding="utf-8", errors="ignore"):
+            if not check_only:
+                CONF_DIR.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(HOME / ".config/starship.toml", star_iso)
+            repairs.append("Migrated legacy starship.toml to isolated ~/.config/hyperion/starship.toml")
+        else:
+            warnings.append("Missing ~/.config/hyperion/starship.toml (run: hyperion upgrade --force)")
+
+    # 2c. Ensure hws.sh exists
+    if not (CONF_DIR / "hws.sh").is_file():
+        if has_local_repo and (repo_dir / "config/hws.sh").is_file():
+            if not check_only:
+                CONF_DIR.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(repo_dir / "config/hws.sh", CONF_DIR / "hws.sh")
+            repairs.append("Restored ~/.config/hyperion/hws.sh")
+        else:
+            warnings.append("Missing ~/.config/hyperion/hws.sh")
+
+    # 2d. Active shell adapter & hook drift repair (Bash / Zsh / Fish)
+    hook_ok, rc_path, adapter_path = _shell_hook_status(active_shell)
+    src_adapter_map = {
+        "bash": "config/bashrc.hyperion.sh",
+        "zsh": "config/zshrc.hyperion.sh",
+        "fish": "config/hyperion.fish",
+    }
+    if not adapter_path.is_file():
+        src_adp = (repo_dir / src_adapter_map[active_shell]) if has_local_repo else None
+        if src_adp and src_adp.is_file():
+            if not check_only:
+                CONF_DIR.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_adp, adapter_path)
+            repairs.append(f"Installed {active_shell} adapter ({adapter_path.name})")
+        else:
+            warnings.append(f"Missing {active_shell} adapter ({adapter_path}); run: hyperion upgrade --force")
+
+    if not hook_ok and (adapter_path.is_file() or (has_local_repo and (repo_dir / src_adapter_map[active_shell]).is_file())):
+        if not check_only:
+            if active_shell == "fish":
+                rc_path.parent.mkdir(parents=True, exist_ok=True)
+                fish_loader = (
+                    f"{HOOK_START}\n"
+                    'if test -f "$HOME/.config/hyperion/hyperion.fish"\n'
+                    '    source "$HOME/.config/hyperion/hyperion.fish"\n'
+                    "end\n"
+                    f"{HOOK_END}\n"
+                )
+                with open(rc_path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(fish_loader)
+            elif active_shell == "zsh":
+                patch_shell_rc(rc_path, '[ -f "$HOME/.config/hyperion/zshrc.sh" ] && source "$HOME/.config/hyperion/zshrc.sh"')
+            else:
+                patch_shell_rc(rc_path, '[ -f "$HOME/.config/hyperion/bashrc.sh" ] && source "$HOME/.config/hyperion/bashrc.sh"')
+        repairs.append(f"Wired {active_shell} startup hook ({rc_path.name})")
+
+    # 2e. Platform & Terminal Visual Reconfiguration (handles Ubuntu 24.04->26.04, Ubuntu->Kali/CachyOS!)
+    if wsl_env:
+        if not stealth_on:
+            wp = _get_win_profile_paths()
+            wt_s = _find_wt_settings(wp)
+            if wt_s:
+                try:
+                    cur_wt = json.loads(strip_jsonc(wt_s.read_text(encoding="utf-8-sig")))
+                    matched = _find_wsl_wt_profile(cur_wt, create_if_missing=False)
+                    bg_disabled = env_map.get("HYPERION_BG_IMAGE", "").strip().lower() == "off"
+                    needs_wt_reconfig = full_mode or (matched is None) or (
+                        not bg_disabled and not matched.get("backgroundImage")
+                    ) or (matched.get("colorScheme") != "Hyperion Carbon")
+                    if needs_wt_reconfig:
+                        if not check_only:
+                            # Ensure wallpaper & scheme are wired to the CURRENT active WSL distro GUID
+                            bg_win = env_map.get("HYPERION_BG_IMAGE", "").strip()
+                            if not bg_disabled and (not bg_win or not re.match(r"^[A-Za-z]:[\\/]", bg_win)):
+                                default_img = _find_default_wallpaper(wp)
+                                if default_img and wp and wp.get("user_wsl"):
+                                    dst_wsl = Path(wp["user_wsl"]) / "Pictures/Wallpaper/Hyperion-BG.jpg"
+                                    dst_wsl.parent.mkdir(parents=True, exist_ok=True)
+                                    if default_img.resolve() != dst_wsl.resolve():
+                                        shutil.copy2(default_img, dst_wsl)
+                                    bg_win = wp["user_win"].rstrip("\\") + "\\Pictures\\Wallpaper\\Hyperion-BG.jpg"
+                            try:
+                                eff_op = float(env_map.get("HYPERION_BG_OPACITY", "0.28") or "0.28")
+                            except Exception:
+                                eff_op = 0.28
+                            if bg_disabled:
+                                update_wt_background(wt_s, backup_dir, disable=True)
+                            elif bg_win:
+                                update_wt_background(wt_s, backup_dir, bg_win_path=bg_win, opacity=eff_op)
+                            # Also ensure Hyperion Carbon scheme is bound to the matched/upserted profile
+                            cur_wt2 = json.loads(strip_jsonc(wt_s.read_text(encoding="utf-8-sig")))
+                            prof2 = _find_wsl_wt_profile(cur_wt2, create_if_missing=True)
+                            if prof2 is not None:
+                                has_scheme = any(
+                                    isinstance(s, dict) and s.get("name") == "Hyperion Carbon"
+                                    for s in cur_wt2.get("schemes", [])
+                                )
+                                if has_scheme and prof2.get("colorScheme") != "Hyperion Carbon":
+                                    prof2["colorScheme"] = "Hyperion Carbon"
+                                    tmp_p = wt_s.with_name("settings.json.hyperion.tmp")
+                                    with open(tmp_p, "w", encoding="utf-8", newline="\n") as f:
+                                        json.dump(cur_wt2, f, indent=4)
+                                        f.write("\n")
+                                    os.replace(tmp_p, wt_s)
+                        repairs.append(f"Reconfigured Windows Terminal profile for '{wsl_distro or 'WSL'}'")
+                except Exception as exc:
+                    warnings.append(f"Could not inspect Windows Terminal settings.json ({exc})")
+    else:
+        if not check_only:
+            added_terms = _sync_linux_themes_from_update()
+            if added_terms:
+                repairs.append(f"Exported Linux terminal themes ({', '.join(added_terms)})")
+
+    # 2f. Python runtime smoke-test (verifies compatibility after Python 3.12 -> 3.13/3.14 OS upgrades)
+    py_errors = []
+    for py_name in ("hyperion", "hyperion-top.py", "hyperion-boot.py", "hyperion-vault", "hyperion-gate"):
+        pt = LOCAL_BIN / py_name
+        if pt.is_file():
+            res = subprocess.run([sys.executable, "-m", "py_compile", str(pt)], capture_output=True, text=True)
+            if res.returncode != 0:
+                py_errors.append(py_name)
+    if py_errors:
+        warnings.append(f"Python syntax check failed on {', '.join(py_errors)} (run: hyperion upgrade --force)")
+
+    # 2g. Dependency audit for the CURRENT distro
+    req_missing, opt_missing = _collect_live_deps(wsl_env, display_srv, pkg_mgr)
+    if req_missing:
+        if fix_deps and not check_only:
+            pkg_list = [p for p in req_missing if p != "starship" or pkg_mgr in ("pacman", "apk")]
+            cmd_list = pkg_install_cmd_list(pkg_mgr, pkg_list)
+            if cmd_list:
+                print(f"  {BLU}▸{RST} Installing missing dependencies via {pkg_mgr}: {', '.join(pkg_list)}...")
+                rc_dep = subprocess.run(cmd_list).returncode
+                if rc_dep == 0:
+                    repairs.append(f"Installed missing packages ({', '.join(pkg_list)})")
+                    req_missing, opt_missing = _collect_live_deps(wsl_env, display_srv, pkg_mgr)
+        if req_missing:
+            warnings.append(f"Missing required: {', '.join(req_missing)} -> {pkg_install_hint(pkg_mgr, req_missing)}")
+    if opt_missing:
+        warnings.append(f"Optional tools missing: {', '.join(opt_missing)} ({pkg_install_hint(pkg_mgr, opt_missing)})")
+
+    # 2h. Refresh install.meta with live distro/shell/platform snapshot
+    if not check_only:
+        meta.update({
+            "version": VERSION,
+            "platform": platform_id,
+            "wsl_label": wsl_info["label"],
+            "wsl_distro": wsl_distro,
+            "distro_id": os_info["id"],
+            "distro_name": os_info["pretty"],
+            "shell": active_shell,
+            "pkg_manager": pkg_mgr or "",
+            "device_name": live_device,
+            "last_update_check": datetime.datetime.now().isoformat(),
+        })
+        try:
+            CONF_DIR.mkdir(parents=True, exist_ok=True)
+            with open(META_FILE, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(meta, f, indent=2)
+                f.write("\n")
+        except Exception:
+            pass
+
+    print(f"\n  {WHT}Local Integrity & Self-Repair:{RST}")
+    if repairs:
+        prefix = "Would repair:" if check_only else "Repaired:"
+        for item in repairs:
+            print(f"    {GRN}✓{RST} {SLV}{prefix if check_only else ''}{' ' if check_only else ''}{item}{RST}")
+    else:
+        print(f"    {GRN}✓{RST} {SLV}All local binaries, shell hooks, Starship isolation & Python checks healthy{RST}")
+    for w in warnings:
+        print(f"    {AMB}!{RST} {DIM}{w}{RST}")
+
+    # ── Phase 3: Upstream Repository Check (Fetch ONLY — never installs!) ────
+    print(f"\n  {WHT}Upstream Repository:{RST} {DIM}github.com/{repo_slug}{RST}")
+    net_probe = env_map.get("HYPERION_NET_PROBE", "1") != "0"
+    if offline or not net_probe:
+        reason = "--offline" if offline else "HYPERION_NET_PROBE=0 (off-grid mode)"
+        print(f"    {DIM}• Skipped upstream check ({reason}).{RST}")
+        print(f"{BDR}{'─' * 66}{RST}\n")
+        return 0
+
+    up = _probe_upstream_state(repo_slug, repo_dir, has_git_repo, timeout=8)
+    _save_update_state(up)
+
+    if up["offline"]:
+        print(f"    {AMB}!{RST} {DIM}Could not reach GitHub ({up['error'] or 'offline'}). Local repairs still applied.{RST}")
+        print(f"{BDR}{'─' * 66}{RST}\n")
+        return 0
+
+    if up["update_available"]:
+        parts = []
+        if up["has_newer_ver"]:
+            parts.append(f"v{up['remote_version']}")
+        if up["commits_behind"] > 0:
+            parts.append(f"+{up['commits_behind']} commit(s)")
+        target_lbl = " · ".join(parts) or "latest"
+        print(f"    {GRN}↑{RST} Update available: {DIM}v{VERSION}{RST} → {WHT}{target_lbl}{RST}")
+        for ln in up.get("recent_commits", []):
+            print(f"      {DIM}· {ln}{RST}")
+        print(f"{BDR}{'─' * 66}{RST}")
+        print(f"  Run {BLU}hyperion upgrade{RST} (or {BLU}hyperion upgrade -y{RST}) to install the update.\n")
+    else:
+        print(f"    {GRN}✓{RST} Hyperion is up to date ({WHT}v{VERSION}{RST}).")
+        print(f"{BDR}{'─' * 66}{RST}\n")
+    return 0
+
+
+def cmd_upgrade(args):
+    """apt-style upgrade: install detected Hyperion updates from GitHub (supports -y / --yes)."""
+    if any(a in ("-h", "--help", "help") for a in args):
+        print(
+            "Usage: hyperion upgrade [-y|--yes] [--force] [--full] [--no-pull]\n"
+            "  Installs repository updates detected by 'hyperion update', preserving hyperion.env,\n"
+            "  workspaces, encrypted vaults, and stealth mode.\n\n"
+            "  -y, --yes  Skip confirmation prompt (e.g. 'hyperion update && hyperion upgrade -y')\n"
+            "  --force    Upgrade/reinstall even if already on the latest version or repo has edits\n"
+            "  --full     Also re-run Nerd Font & terminal visual setup steps\n"
+            "  --no-pull  Re-apply local repository files without pulling from GitHub"
+        )
+        return 0
+
+    auto_yes = "-y" in args or "--yes" in args
+    force = "--force" in args
+    full_mode = "--full" in args
+    no_pull = "--no-pull" in args
+
+    env_map = parse_env_file(ENV_FILE)
+    repo_slug = get_repo_slug(env_map)
+    stealth_on = env_map.get("HYPERION_STEALTH", "0") == "1"
     meta = {}
     if META_FILE.exists():
         try:
@@ -1294,59 +2035,60 @@ def cmd_update(args):
     repo_dir = Path(meta.get("repo_dir", "")) if meta.get("repo_dir") else None
     has_git_repo = bool(repo_dir and (repo_dir / ".git").exists() and (repo_dir / "install.sh").is_file())
 
-    print(f"\n{WHT}HYPERION UPDATER{RST}  {DIM}v{VERSION} · github.com/{repo_slug}{RST}")
-    print(f"{BDR}{'─' * 62}{RST}")
+    print(f"\n{WHT}HYPERION UPGRADE{RST}  {DIM}v{VERSION} · github.com/{repo_slug}{RST}")
+    print(f"{BDR}{'─' * 66}{RST}")
 
-    remote = None if no_pull else fetch_github_latest(repo_slug, timeout=8)
-    remote_ver = remote["version"] if remote else ""
-    has_newer_ver = bool(remote_ver and parse_semver(remote_ver) > parse_semver(VERSION))
+    # Probe upstream (reuse fresh cache from `hyperion update` unless --force or stale)
+    up = None
+    if not no_pull:
+        cached = None if force else _load_update_state(max_age_sec=900)
+        if cached and cached.get("repo_slug") == repo_slug and cached.get("local_version") == VERSION:
+            up = cached
+        else:
+            print(f"  {BLU}▸{RST} {SLV}Checking upstream repository...{RST}")
+            up = _probe_upstream_state(repo_slug, repo_dir, has_git_repo, timeout=8)
+            _save_update_state(up)
 
-    inst_flags = ["--quick", "--no-launch"]
-    if not full_mode:
-        inst_flags.extend(["--no-terminal", "--no-font"])
-
-    # Mode 1: Update from tracked Git clone
-    if has_git_repo:
-        commits_behind = 0
-        recent_commits = []
-        if not no_pull:
-            print(f"  {BLU}▸{RST} {SLV}Fetching latest commits & tags from origin...{RST}")
-            fetch_res = subprocess.run(
-                ["git", "-C", str(repo_dir), "fetch", "--tags", "--quiet"],
-                capture_output=True, text=True,
-            )
-            if fetch_res.returncode != 0:
-                print(f"  {AMB}!{RST} {DIM}git fetch failed ({fetch_res.stderr.strip() or 'offline'}).{RST}")
-            else:
-                cnt = subprocess.run(
-                    ["git", "-C", str(repo_dir), "rev-list", "--count", "HEAD..@{u}"],
-                    capture_output=True, text=True,
-                )
-                if cnt.returncode == 0 and cnt.stdout.strip().isdigit():
-                    commits_behind = int(cnt.stdout.strip())
-                if commits_behind > 0:
-                    lg = subprocess.run(
-                        ["git", "-C", str(repo_dir), "log", "--oneline", "-n", "6", "HEAD..@{u}"],
-                        capture_output=True, text=True,
-                    )
-                    if lg.returncode == 0:
-                        recent_commits = [ln.strip() for ln in lg.stdout.splitlines() if ln.strip()]
-
-        if check_only:
-            if has_newer_ver or commits_behind > 0:
-                target_lbl = f"v{remote_ver}" if has_newer_ver else f"+{commits_behind} commit(s) on main"
-                print(f"  {GRN}↑{RST} Update available: {DIM}v{VERSION}{RST} → {WHT}{target_lbl}{RST}")
-                for ln in recent_commits:
-                    print(f"    {DIM}· {ln}{RST}")
-                print(f"\n  Run {BLU}hyperion update{RST} to upgrade.\n")
-            else:
-                print(f"  {GRN}✓{RST} Hyperion is up to date ({WHT}v{VERSION}{RST}).\n")
-            return 0
-
-        if not no_pull and not force and not has_newer_ver and commits_behind == 0:
+        if up["offline"] and not has_git_repo:
+            print(f"  {RED}✗{RST} Unable to reach GitHub ({repo_slug}). Check your internet connection.\n")
+            return 1
+        if not up["update_available"] and not force:
             print(f"  {GRN}✓{RST} Already on the latest version ({WHT}v{VERSION}{RST}). {DIM}Use --force to reinstall.{RST}\n")
             return 0
 
+    # Display upgrade summary & confirm (unless -y / --yes)
+    target_ver = (up or {}).get("remote_version") or VERSION
+    commits_behind = (up or {}).get("commits_behind", 0)
+    recent_commits = (up or {}).get("recent_commits", [])
+    active_shell = detect_active_shell()
+    wsl_info = detect_wsl_info()
+
+    summary_target = f"v{target_ver}" if (up and up.get("has_newer_ver")) else (
+        f"v{VERSION} (+{commits_behind} commit(s))" if commits_behind > 0 else f"v{VERSION} (reinstall)"
+    )
+    print(f"  {DIM}Upgrade plan :{RST} {DIM}v{VERSION}{RST} → {WHT}{summary_target}{RST}")
+    print(f"  {DIM}Target env   :{RST} {SLV}{wsl_info['label']} · {active_shell}{' · stealth preserved' if stealth_on else ''}{RST}")
+    for ln in recent_commits:
+        print(f"    {DIM}· {ln}{RST}")
+
+    if not auto_yes:
+        if not sys.stdin.isatty():
+            print(f"\n  {AMB}!{RST} Non-interactive shell detected. Re-run with {BLU}hyperion upgrade -y{RST}.\n")
+            return 1
+        ans = input(f"\n  {BLU}›{RST} Proceed with upgrade? [Y/n]: ").strip().lower()
+        if ans in ("n", "no"):
+            print(f"  {DIM}Upgrade cancelled.{RST}\n")
+            return 0
+
+    # Preserve stealth mode cleanly (never leak wallpaper back onto PowerShell/WT during upgrade)
+    inst_flags = ["--quick", "--no-launch", "--shell", active_shell]
+    if stealth_on or not full_mode:
+        inst_flags.append("--no-terminal")
+    if not full_mode:
+        inst_flags.append("--no-font")
+
+    # Mode 1: Upgrade from tracked Git clone
+    if has_git_repo:
         if not no_pull:
             dirty = subprocess.run(
                 ["git", "-C", str(repo_dir), "status", "--porcelain"],
@@ -1354,54 +2096,38 @@ def cmd_update(args):
             )
             if dirty.returncode == 0 and dirty.stdout.strip() and not force:
                 print(f"  {AMB}!{RST} Local uncommitted changes detected in {DIM}{repo_dir}{RST}.")
-                print(f"    Commit/stash your changes first, or run {BLU}hyperion update --force{RST}.\n")
+                print(f"    Commit/stash your changes first, or run {BLU}hyperion upgrade --force -y{RST}.\n")
                 return 1
-            if commits_behind > 0 or has_newer_ver:
-                print(f"  {BLU}▸{RST} {SLV}Pulling updates ({commits_behind or 'latest'} change(s))...{RST}")
+            if commits_behind > 0 or (up and up.get("has_newer_ver")) or force:
+                print(f"  {BLU}▸{RST} {SLV}Pulling latest updates from origin...{RST}")
                 pull = subprocess.run(
                     ["git", "-C", str(repo_dir), "pull", "--ff-only"],
                     capture_output=True, text=True,
                 )
                 if pull.returncode != 0:
-                    print(f"  {RED}✗{RST} git pull --ff-only failed: {pull.stderr.strip()}")
+                    print(f"  {RED}✗{RST} git pull --ff-only failed: {pull.stderr.strip()}\n")
                     return 1
-                for ln in recent_commits:
-                    print(f"    {DIM}· {ln}{RST}")
 
-        print(f"  {BLU}▸{RST} {SLV}Applying Hyperion update...{RST}\n")
+        print(f"  {BLU}▸{RST} {SLV}Installing upgraded Hyperion runtime...{RST}\n")
         rc = subprocess.run(["bash", str(repo_dir / "install.sh")] + inst_flags).returncode
         if rc == 0:
+            UPDATE_STATE_FILE.unlink(missing_ok=True)
             new_ver = read_installed_version()
             _reload_hud_if_active()
-            print(f"  {GRN}✓{RST} Hyperion updated ({DIM}v{VERSION}{RST} → {WHT}v{new_ver}{RST}).\n")
+            print(f"  {GRN}✓{RST} Hyperion upgraded ({DIM}v{VERSION}{RST} → {WHT}v{new_ver}{RST}).\n")
         return rc
 
-    # Mode 2: Standalone GitHub tarball auto-updater (works even if cloned repo was deleted)
+    # Mode 2: Standalone GitHub tarball upgrader (works even if cloned repo was deleted)
     if no_pull:
         print(f"  {RED}✗{RST} Local repo directory not found; remove --no-pull to download directly from GitHub.\n")
         return 1
-    if not remote:
-        print(f"  {RED}✗{RST} Unable to reach GitHub ({repo_slug}). Check your internet connection.\n")
-        return 1
-
-    if check_only:
-        if has_newer_ver:
-            print(f"  {GRN}↑{RST} Update available: {DIM}v{VERSION}{RST} → {WHT}v{remote_ver}{RST} ({remote['html_url']})")
-            print(f"\n  Run {BLU}hyperion update{RST} to upgrade.\n")
-        else:
-            print(f"  {GRN}✓{RST} Hyperion is up to date ({WHT}v{VERSION}{RST}).\n")
-        return 0
-
-    if not has_newer_ver and not force:
-        print(f"  {GRN}✓{RST} Already on the latest release ({WHT}v{VERSION}{RST}). {DIM}Use --force to reinstall.{RST}\n")
-        return 0
-
+    tar_url = (up or {}).get("tarball_url") or f"https://github.com/{repo_slug}/archive/refs/heads/main.tar.gz"
     with tempfile.TemporaryDirectory() as td:
-        tar_path = Path(td) / "hyperion-update.tar.gz"
+        tar_path = Path(td) / "hyperion-upgrade.tar.gz"
         extract_dir = Path(td) / "src"
         extract_dir.mkdir(parents=True, exist_ok=True)
         try:
-            _download_tarball(remote["tarball_url"], tar_path)
+            _download_tarball(tar_url, tar_path)
             _safe_extract_tar(tar_path, extract_dir)
         except Exception as exc:
             print(f"  {RED}✗{RST} Download/extract failed: {exc}\n")
@@ -1416,7 +2142,7 @@ def cmd_update(args):
 
         rc = subprocess.run(["bash", str(unpacked_repo / "install.sh")] + inst_flags).returncode
         if rc == 0:
-            # Keep previous repo_dir (or clear temp dir path) in install.meta
+            UPDATE_STATE_FILE.unlink(missing_ok=True)
             if META_FILE.exists():
                 try:
                     new_meta = json.loads(META_FILE.read_text(encoding="utf-8"))
@@ -1428,7 +2154,7 @@ def cmd_update(args):
                     pass
             new_ver = read_installed_version()
             _reload_hud_if_active()
-            print(f"  {GRN}✓{RST} Hyperion updated via GitHub ({DIM}v{VERSION}{RST} → {WHT}v{new_ver}{RST}).\n")
+            print(f"  {GRN}✓{RST} Hyperion upgraded via GitHub ({DIM}v{VERSION}{RST} → {WHT}v{new_ver}{RST}).\n")
         return rc
 
 
@@ -1787,8 +2513,9 @@ def cmd_help():
                                               Hide Hyperion behind decoy shell & encrypted auth gate
   hyperion login                              Authenticate into stealth Hyperion session
   hyperion lock                               Immediately lock all project vaults & enable stealth
-  hyperion update [--check | --full | --force]
-                                              Check or self-update Hyperion from GitHub
+  hyperion update [--offline | --check | --fix-deps | --full]
+                                              Re-scan distro/env, self-repair configs & check GitHub
+  hyperion upgrade [-y | --force | --full]    Install detected updates from GitHub (apt-style)
   hyperion launch                             Start a Hyperion tmux session with telemetry HUD
   hyperion reload                             Reload hyperion.env and hot-restart the top HUD pane
   hyperion hud [toggle|on|off]                Toggle fullscreen zoom or default HUD auto-launch
@@ -1836,8 +2563,10 @@ def main():
         return cmd_config(rest)
     if cmd == "doctor":
         return cmd_doctor()
-    if cmd in ("update", "upgrade"):
+    if cmd == "update":
         return cmd_update(rest)
+    if cmd == "upgrade":
+        return cmd_upgrade(rest)
     if cmd == "uninstall":
         return cmd_uninstall(rest)
 

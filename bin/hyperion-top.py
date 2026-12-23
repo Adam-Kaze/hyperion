@@ -121,6 +121,9 @@ def get_device_name():
     env_dev = os.environ.get("HYPERION_DEVICE", "").strip()
     if env_dev:
         return env_dev.upper()
+    live_host = socket.gethostname().strip()
+    if live_host and live_host.lower() not in ("localhost", "localhost.localdomain"):
+        return live_host.upper()
     meta_path = os.path.expanduser("~/.config/hyperion/install.meta")
     if os.path.exists(meta_path):
         try:
@@ -130,7 +133,7 @@ def get_device_name():
                 return dev.upper()
         except Exception:
             pass
-    return socket.gethostname().upper()
+    return (live_host or "WORKSTATION").upper()
 
 
 def parse_ollama_endpoint():
@@ -288,14 +291,20 @@ def read_active_ports():
 
 
 def detect_lan_ip():
+    # 1. Distro-agnostic global IPv4 address via iproute2 (works off-grid & on Arch/CachyOS/Alpine)
     try:
         out = subprocess.check_output(
-            ["hostname", "-I"], stderr=subprocess.DEVNULL, text=True
-        ).strip()
-        if out:
-            return out.split()[0]
+            ["ip", "-4", "-o", "addr", "show", "scope", "global", "up"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        for line in out.splitlines():
+            m = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)/", line)
+            if m and not m.group(1).startswith("127."):
+                return m.group(1)
     except Exception:
         pass
+    # 2. Route-based source IP
     try:
         out = subprocess.check_output(
             ["ip", "-4", "route", "get", "1.1.1.1"], stderr=subprocess.DEVNULL, text=True
@@ -303,6 +312,25 @@ def detect_lan_ip():
         m = re.search(r"\bsrc\s+(\d+\.\d+\.\d+\.\d+)", out)
         if m:
             return m.group(1)
+    except Exception:
+        pass
+    # 3. Zero-dependency Python UDP socket probe (no packets sent, works even without iproute2/hostname)
+    for probe_ip in ("10.255.255.255", "1.1.1.1"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((probe_ip, 1))
+                ip = s.getsockname()[0]
+                if ip and not ip.startswith("127."):
+                    return ip
+        except Exception:
+            pass
+    # 4. Legacy GNU hostname -I fallback (Debian/Ubuntu)
+    try:
+        out = subprocess.check_output(
+            ["hostname", "-I"], stderr=subprocess.DEVNULL, text=True
+        ).strip()
+        if out:
+            return out.split()[0]
     except Exception:
         pass
     return "127.0.0.1"

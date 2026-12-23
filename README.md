@@ -6,7 +6,7 @@
 
 *Enterprise-grade terminal workspace featuring a persistent 15-line TrueColor telemetry HUD, isolated `tmux` session architecture, live identity/background controls, zero-lag project path cloaking (`hws`), and one-command GitHub self-updates.*
 
-[![Version](https://img.shields.io/badge/version-v1.0.0-6CB6FF?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v1.1.0-6CB6FF?style=flat-square)](CHANGELOG.md)
 [![CI](https://img.shields.io/github/actions/workflow/status/Adam-Kaze/hyperion/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/Adam-Kaze/hyperion/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/platform-WSL%203%20%7C%20WSL%202%20%7C%20Linux-56D364?style=flat-square)](#install)
 [![Runtime](https://img.shields.io/badge/runtime-Bash%20%2B%20Python%203%20Stdlib-E3B341?style=flat-square)](#architecture)
@@ -23,10 +23,10 @@
 | Pillar | Capability |
 | :--- | :--- |
 | **Zero External Python Deps** | Built strictly on Bash + Python 3 standard library (`3.10–3.12+`) — zero PyPI supply-chain surface, instant startup. |
-| **WSL 3 First, Universal Everywhere** | Native **WSL 3** (`wslc` container runtime + Windows host CIM telemetry + UTF-16 clipboard), with full compatibility across **WSL 2**, **WSL 1**, and **native Linux** (`apt`, `pacman`, `dnf`, `zypper`, `apk`). |
-| **Isolated `tmux` Architecture** | Runs on a dedicated `tmux -L hyperion` socket with non-login shell panes so keybindings never collide with personal `tmux` sessions. |
+| **WSL 3 First, Universal Everywhere** | Native **WSL 3** (`wslc` + deterministic Windows Terminal WSL GUID matching + UTF-16 clipboard) plus zero-bloat selective installs across **WSL 2/1** and **any Linux distro** (CachyOS, Arch, Ubuntu, Debian, Kali, Fedora, openSUSE, Void, Alpine, Immutable OS) with **Bash, Zsh & Fish** adapters. |
+| **Isolated `tmux` Architecture** | Runs on a dedicated `tmux -L hyperion` socket with wildcard 24-bit TrueColor (`*:RGB`) and isolated `STARSHIP_CONFIG` (`~/.config/hyperion/starship.toml`) so distro updates never break your setup. |
 | **Live Zero-Friction Customization** | Change operator name (`hyperion user`), host/server (`hyperion host`), or terminal wallpaper & opacity (`hyperion bg pick`) live—no manual file editing, no `sudo`, no restarts. |
-| **One-Command GitHub Self-Update** | Run `hyperion update` to pull the latest SemVer release or commit directly from GitHub (works for both Git clones and standalone installs) with live HUD hot-reload. |
+| **Self-Repairing `update` & `apt`-Style `upgrade`** | `hyperion update` re-scans distro/shell/dependencies, self-repairs config drift (e.g. Ubuntu 24.04 → 26.04 or Ubuntu → Kali/CachyOS), and checks GitHub; `hyperion upgrade -y` applies repository updates cleanly with live HUD hot-reload. |
 | **Encrypted Project Vaults & Stealth Mode** | Lock any `hws` project with `gocryptfs` (AES-256-GCM; unlock once per terminal session, auto-lock on exit) and hide Hyperion behind a vanilla decoy user + cryptographic auth gate (`hyperion stealth isolate`). |
 | **OPSEC & Air-Gapped Ready** | Local `.env` / workspace registries never enter Git; set `HYPERION_NET_PROBE=0` for strict off-grid sessions with zero outbound probes. |
 
@@ -57,7 +57,7 @@ flowchart LR
 | Component | Minimum | Recommended |
 | :--- | :--- | :--- |
 | **OS / Platform** | Linux (Ubuntu 20.04+, Debian 11+, Arch, Fedora, openSUSE, Alpine) or Windows 10/11 with **WSL 1 / WSL 2** | **Windows 11 + WSL 3 (Ubuntu 24.04 LTS)** or modern native Linux (kernel 6.x) |
-| **Shell** | `bash` 4.0+ | `bash` 5.2+ |
+| **Shell** | `bash` 4.0+, `zsh` 5.8+, or `fish` 3.4+ | `bash` 5.2+, `zsh` 5.9+, or `fish` 3.7+ *(CachyOS default supported natively)* |
 | **Python** | `python3` 3.8+ *(stdlib only)* | `python3` 3.12 *(CI-tested on 3.10–3.12)* |
 | **Multiplexer** | `tmux` 3.2+ | `tmux` 3.4+ |
 | **Prompt** | Optional *(falls back cleanly)* | `starship` *(auto-installed by `install.sh`)* |
@@ -96,22 +96,27 @@ The interactive TrueColor TUI installer provisions everything in a single pass:
 ./install.sh --quick              # Unattended install/update with defaults
 ./install.sh --user Kyle          # Pre-set operator name
 ./install.sh --target wsl3        # Override platform detection (auto|wsl3|wsl2|wsl1|linux)
+./install.sh --shell fish         # Override active shell adapter (auto|bash|zsh|fish)
 ./install.sh --uninstall          # Cleanly remove Hyperion and restore shell backups
 ```
 
 ---
 
-## Updating Hyperion
+## Updating & Self-Repairing (`apt`-Style)
 
-Check for new versions or self-update directly from GitHub with one command:
+Hyperion separates **environment self-repair + upstream check** (`update`) from **installing remote code** (`upgrade`), mirroring `sudo apt update && sudo apt upgrade -y`:
 
 ```bash
-hyperion update --check           # Check GitHub for newer releases/commits (read-only)
-hyperion update                   # Pull/download latest release, apply update & hot-reload HUD
-hyperion update --full            # Also re-run Nerd Font & Windows Terminal theme sync
+hyperion update                   # Re-scan distro/shell/deps, self-repair configs & check GitHub
+hyperion update --offline         # Local distro/env scan & self-repair only (zero network)
+hyperion update --check           # Read-only audit of drift & available updates
+hyperion update --fix-deps        # Also install missing OS dependencies via your distro pkg manager
+hyperion upgrade                  # Review & confirm installing detected updates from GitHub
+hyperion upgrade -y               # Unattended upgrade (or chain: hyperion update && hyperion upgrade -y)
+hyperion upgrade --force -y       # Force reinstall even if already on the latest version
 ```
 
-*(Alias `hyperion upgrade` is also supported. Works both from a Git clone and standalone if the cloned folder was removed.)*
+*Safe across OS upgrades (`Ubuntu 24.04 → 26.04`), distro switches (`Ubuntu → Kali / CachyOS`), and shell switches (`bash → fish / zsh`). Works from both Git clones and standalone installs.*
 
 ---
 
@@ -124,13 +129,14 @@ hyperion update --full            # Also re-run Nerd Font & Windows Terminal the
 | `hyperion bg [pick\|<image>\|opacity <v>\|off\|reset]` | Pick or apply terminal wallpaper & opacity live (auto-backs up Windows Terminal `settings.json`) |
 | `hyperion stealth [status\|on\|off\|encrypt\|isolate]` | Hide Hyperion behind a vanilla decoy shell & encrypted `gocryptfs` auth gate (single-user or dual-user OS isolation) |
 | `hyperion login` / `hyperion lock` | Authenticate into a stealth Hyperion session, or immediately lock all vaults & engage stealth |
-| `hyperion update [--check\|--full\|--force]` | Check or self-update Hyperion from GitHub |
+| `hyperion update [--offline\|--check\|--fix-deps]` | Re-scan distro/shell/deps, self-repair local configs & check GitHub (read-only) |
+| `hyperion upgrade [-y\|--force\|--full]` | Install detected updates from GitHub (`-y` skips confirmation prompt) |
 | `hyperion doctor` | Audit platform, Python, `tmux`, Starship, Nerd Font, UTF-16 clipboard, Ollama, `hws`, and version status |
 | `hyperion reload` | Re-read `~/.config/hyperion/hyperion.env` and hot-restart the top HUD pane |
 | `hyperion config [list\|get\|set\|edit]` | Inspect or update `~/.config/hyperion/hyperion.env` (auto-reloads HUD on `set`) |
 | `hyperion hud [toggle\|on\|off]` | Toggle fullscreen workspace zoom or default HUD auto-launch |
 | `hyperion uninstall [--purge]` | Cleanly remove binaries, shell hooks, and restore backups |
-| `hyperion version` | Print installed SemVer release (`Hyperion v1.0.0`) |
+| `hyperion version` | Print installed SemVer release (`Hyperion v1.1.0`) |
 
 ---
 

@@ -21,6 +21,8 @@ if ! command -v python3 >/dev/null 2>&1; then
         sudo zypper install -y python3
     elif command -v apk >/dev/null 2>&1; then
         sudo apk add --no-cache python3
+    elif command -v xbps-install >/dev/null 2>&1; then
+        sudo xbps-install -y python3
     else
         echo "[ERROR] Please install python3 first, then re-run ./install.sh"
         exit 1

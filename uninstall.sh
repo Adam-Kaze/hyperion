@@ -55,19 +55,25 @@ rm -f \
     "$LOCAL_BIN/tmux-clip"
 printf '  %s✓%s Removed binaries from ~/.local/bin\n' "$C_GRN" "$C_RST"
 
-# 2. Cleanly strip only Hyperion block from ~/.bashrc (preserve everything else)
-if [ -f "$HOME/.bashrc" ] && command -v python3 >/dev/null 2>&1; then
-    python3 - "$HOME/.bashrc" << 'PYEOF'
+# 2. Cleanly strip only Hyperion hooks from Bash, Zsh, and Fish (preserve everything else)
+CLEANED_SHELLS=()
+if command -v python3 >/dev/null 2>&1; then
+    for rc_file in "$HOME/.bashrc" "$HOME/.zshrc"; do
+        if [ -f "$rc_file" ]; then
+            if python3 - "$rc_file" << 'PYEOF'
 import sys
 from pathlib import Path
 
 p = Path(sys.argv[1])
-lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+orig = p.read_text(encoding="utf-8", errors="ignore")
+lines = orig.splitlines()
 out = []
 i = 0
+removed = False
 while i < len(lines):
     s = lines[i].strip()
     if s in ("# >>> hyperion initialize >>>", "# >>> hyperion stealth gate >>>"):
+        removed = True
         end_tag = "# <<< hyperion initialize <<<" if "initialize" in s else "# <<< hyperion stealth gate <<<"
         i += 1
         while i < len(lines) and lines[i].strip() != end_tag:
@@ -76,30 +82,50 @@ while i < len(lines):
             i += 1
         continue
     if s in ("# === HYPERION WORKSTATION ===", "# === HYPERION PERSISTENT HUD ==="):
+        removed = True
         i += 1
-        if i < len(lines) and ".config/hyperion/bashrc.sh" in lines[i]:
+        if i < len(lines) and (".config/hyperion/bashrc.sh" in lines[i] or ".config/hyperion/zshrc.sh" in lines[i]):
             i += 1
         continue
     out.append(lines[i])
     i += 1
 
-while out and out[-1].strip() == "":
-    out.pop()
-with open(p, "w", encoding="utf-8", newline="\n") as f:
-    if out:
-        f.write("\n".join(out) + "\n")
+if removed:
+    while out and out[-1].strip() == "":
+        out.pop()
+    with open(p, "w", encoding="utf-8", newline="\n") as f:
+        if out:
+            f.write("\n".join(out) + "\n")
+    sys.exit(0)
+sys.exit(1)
 PYEOF
-    printf '  %s✓%s Cleaned Hyperion hook from ~/.bashrc\n' "$C_GRN" "$C_RST"
+            then
+                CLEANED_SHELLS+=("$(basename "$rc_file")")
+            fi
+        fi
+    done
 fi
 
-# 3. Restore latest starship.toml backup if available
-LATEST_STARSHIP=""
-if [ -d "$CONF_DIR/backups" ]; then
-    LATEST_STARSHIP=$(find "$CONF_DIR/backups" -maxdepth 2 -name "starship.toml" -type f 2>/dev/null | sort | tail -n 1 || true)
+FISH_CONF="$HOME/.config/fish/conf.d/hyperion.fish"
+if [ -f "$FISH_CONF" ]; then
+    rm -f "$FISH_CONF"
+    CLEANED_SHELLS+=("fish/conf.d/hyperion.fish")
 fi
-if [ -n "$LATEST_STARSHIP" ] && [ -f "$LATEST_STARSHIP" ]; then
-    cp "$LATEST_STARSHIP" "$HOME/.config/starship.toml"
-    printf '  %s✓%s Restored previous ~/.config/starship.toml from backup\n' "$C_GRN" "$C_RST"
+
+if [ "${#CLEANED_SHELLS[@]}" -gt 0 ]; then
+    printf '  %s✓%s Cleaned Hyperion hook(s): %s\n' "$C_GRN" "$C_RST" "${CLEANED_SHELLS[*]}"
+fi
+
+# 3. Restore legacy v1.0.0 ~/.config/starship.toml ONLY if Hyperion previously overwrote it
+if [ -f "$HOME/.config/starship.toml" ] && grep -q "HYPERION_PROMPT_USER" "$HOME/.config/starship.toml" 2>/dev/null; then
+    LATEST_STARSHIP=""
+    if [ -d "$CONF_DIR/backups" ]; then
+        LATEST_STARSHIP=$(find "$CONF_DIR/backups" -maxdepth 2 -name "starship.toml" -type f 2>/dev/null | sort | tail -n 1 || true)
+    fi
+    if [ -n "$LATEST_STARSHIP" ] && [ -f "$LATEST_STARSHIP" ]; then
+        cp "$LATEST_STARSHIP" "$HOME/.config/starship.toml"
+        printf '  %s✓%s Restored previous ~/.config/starship.toml from backup\n' "$C_GRN" "$C_RST"
+    fi
 fi
 
 # 4. Handle config directory (~/.config/hyperion)
@@ -118,5 +144,6 @@ if [ -d "$CONF_DIR" ]; then
     fi
 fi
 
-printf '\n  %sHyperion uninstalled.%s Open a new terminal or run: %sexec bash%s\n\n' \
-    "$C_GRN" "$C_RST" "$C_WHT" "$C_RST"
+SHELL_BASENAME=$(basename "${SHELL:-bash}")
+printf '\n  %sHyperion uninstalled.%s Open a new terminal or run: %sexec %s%s\n\n' \
+    "$C_GRN" "$C_RST" "$C_WHT" "$SHELL_BASENAME" "$C_RST"

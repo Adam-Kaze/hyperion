@@ -23,6 +23,11 @@ if [ "${HYPERION_STEALTH:-0}" = "1" ] && [ "${HYPERION_STEALTH_BYPASS:-0}" != "1
     return 0
 fi
 
+# Isolate Hyperion's Starship theme so distro configs (~/.config/starship.toml) are never overwritten
+if [ -f "$HOME/.config/hyperion/starship.toml" ]; then
+    export STARSHIP_CONFIG="$HOME/.config/hyperion/starship.toml"
+fi
+
 _hyperion_sync_identity() {
     local _u="" _h="" _k _v _env_src="$HOME/.config/hyperion/hyperion.env"
     [ -n "${HYPERION_CORE_MOUNT:-}" ] && [ -f "$HYPERION_CORE_MOUNT/hyperion.env" ] && _env_src="$HYPERION_CORE_MOUNT/hyperion.env"
@@ -61,7 +66,7 @@ hyperion() {
     local _rc=$?
     if [ "$_rc" -eq 0 ]; then
         case "${1:-}" in
-            user|host|config)
+            user|host|config|update|upgrade)
                 _hyperion_sync_identity
                 ;;
         esac
@@ -95,15 +100,23 @@ if command -v dircolors >/dev/null 2>&1; then
 fi
 export LS_COLORS="$(printf '%s' "${LS_COLORS:-}" | sed -E 's/(ow|tw|st)=[^:]*//g; s/::*/:/g; s/:$//'):di=01;34:ow=01;34:tw=01;34:st=01;34:"
 
-# Semantic CLI aliases with portable fallbacks
-if command -v lsd >/dev/null 2>&1; then
+# Semantic CLI aliases with portable fallbacks (CachyOS/Arch eza -> lsd -> GNU ls -> POSIX/BusyBox ls)
+if command -v eza >/dev/null 2>&1; then
+    alias ls='eza --icons=auto --group-directories-first'
+    alias ll='eza -lh --icons=auto --group-directories-first'
+    alias la='eza -lah --icons=auto --group-directories-first'
+elif command -v lsd >/dev/null 2>&1; then
     alias ls='lsd --group-directories-first'
     alias ll='lsd -lh --group-directories-first'
     alias la='lsd -lah --group-directories-first'
-else
+elif ls --color=auto --group-directories-first /dev/null >/dev/null 2>&1; then
     alias ls='ls --color=auto --group-directories-first'
     alias ll='ls -lh --color=auto --group-directories-first'
     alias la='ls -lah --color=auto --group-directories-first'
+else
+    alias ls='ls --color=auto'
+    alias ll='ls -lh --color=auto'
+    alias la='ls -lah --color=auto'
 fi
 if command -v bat >/dev/null 2>&1; then
     alias cat='bat --paging=never --theme="OneHalfDark" --style=plain'

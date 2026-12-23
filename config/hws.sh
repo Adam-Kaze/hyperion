@@ -71,7 +71,7 @@ _hws_norm_mask() {
 }
 
 _hws_refresh_prompt() {
-    declare -F _hyperion_pwd_hook >/dev/null 2>&1 && _hyperion_pwd_hook
+    typeset -f _hyperion_pwd_hook >/dev/null 2>&1 && _hyperion_pwd_hook
 }
 
 _hws_vault_is_unlocked() {
@@ -90,6 +90,7 @@ _hws_fmt_record() {
 
 # Register workspace shortcut functions in the active shell (0ms overhead)
 _hws_sync_commands() {
+    [ -n "${ZSH_VERSION:-}" ] && setopt local_options sh_word_split
     _hws_ensure_files
     local old_cmd
     for old_cmd in ${_HWS_REGISTERED_CMDS:-}; do
@@ -443,9 +444,10 @@ hws() {
                 printf '  %sPlaintext directory will be securely replaced after verified encryption.%s\n' "$_HWS_C_DIM" "$_HWS_C_RST"
             fi
             local ans=""
-            read -rp "  Proceed? [y/N]: " ans
-            case "${ans,,}" in
-                y|yes) ;;
+            printf '  Proceed? [y/N]: '
+            read -r ans
+            case "$ans" in
+                [yY]|[yY][eE][sS]) ;;
                 *) echo "[HWS] Cancelled."; return 0 ;;
             esac
 
