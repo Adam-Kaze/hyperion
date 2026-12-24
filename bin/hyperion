@@ -860,13 +860,174 @@ def _save_wt_bg_state(state):
     os.replace(tmp, WT_BG_STATE_FILE)
 
 
-def _resolve_wt_bg_target(current, wt_profile_id_raw):
-    """Resolve the exact WT profile object for the active tab using WT_PROFILE_ID.
+def _merge_wslenv_value(existing_raw):
+    """Ensure WT_PROFILE_ID and WT_SESSION are in WSLENV without duplicating entries."""
+    tokens = [t.strip() for t in str(existing_raw or "").split(":") if t.strip()]
+    present = {t.split("/", 1)[0].upper() for t in tokens}
+    changed = False
+    for var in ("WT_PROFILE_ID", "WT_SESSION"):
+        if var not in present:
+            tokens.append(var)
+            present.add(var)
+            changed = True
+    return ":".join(tokens), changed
 
-    Targeting ONLY the active profile GUID guarantees other profiles (e.g. open PowerShell
-    tabs or newly launched CMD windows) are NEVER impacted when opening a WSL distro tab.
-    Falls back to `profiles.defaults` ONLY when WT_PROFILE_ID is absent (e.g. delegated defTerm
-    `Win+R -> wsl`), in which case non-WSL profiles are shielded with temporary `backgroundImage: null`.
+
+def _ensure_wslenv_wt_vars():
+    """Register WT_PROFILE_ID & WT_SESSION in Windows User WSLENV so WT passes profile GUIDs into WSL."""
+    ps_script = """
+$ProgressPreference = 'SilentlyContinue'
+$cur = [Environment]::GetEnvironmentVariable('WSLENV', 'User')
+$parts = @()
+if ($cur) { $parts = @($cur -split ':' | Where-Object { $_.Trim() -ne '' }) }
+$seen = @{}
+foreach ($p in $parts) { $seen[($p -split '/')[0].ToUpperInvariant()] = $true }
+$changed = $false
+foreach ($v in @('WT_PROFILE_ID', 'WT_SESSION')) {
+    if (-not $seen.ContainsKey($v)) {
+        $parts += $v
+        $seen[$v] = $true
+        $changed = $true
+    }
+}
+if ($changed) {
+    [Environment]::SetEnvironmentVariable('WSLENV', ($parts -join ':'), 'User')
+    Write-Output 'UPDATED'
+} else {
+    Write-Output 'OK'
+}
+"""
+    try:
+        res = _run_ps(ps_script, timeout=10)
+        return bool(res and res.returncode == 0 and "UPDATED" in (res.stdout or ""))
+    except Exception:
+        return False
+
+
+def _detect_wt_parent_process():
+    """Walk Windows parent chain past wsl.exe/wslhost.exe to detect invoking shell when WT_PROFILE_ID is absent."""
+    if os.environ.get("HYPERION_SKIP_PS_PARENT") == "1":
+        return ""
+    ps_script = (
+        "$ProgressPreference='SilentlyContinue'; "
+        "$all=@{}; Get-CimInstance Win32_Process | ForEach-Object { $all[$_.ProcessId]=$_ }; "
+        "$w=$all.Values | Where-Object { $_.Name -eq 'wsl.exe' } | Sort-Object CreationDate -Descending | Select-Object -First 1; "
+        "while ($w -and $w.Name -match '^wsl(host)?\\.exe$') { $w=$all[$w.ParentProcessId] }; "
+        "if ($w) { Write-Output $w.Name }"
+    )
+    try:
+        res = _run_ps(ps_script, timeout=4)
+        if res and res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip().splitlines()[-1].strip().lower()
+    except Exception:
+        pass
+    return ""
+
+
+def _find_profile_for_parent_proc(current, parent_proc):
+    """Map an invoking Windows shell executable to its exact Windows Terminal profile."""
+    p_low = str(parent_proc or "").strip().lower()
+    if not p_low:
+        return None
+    plist = current.get("profiles", {}).get("list", [])
+    if not isinstance(plist, list):
+        return None
+
+    if p_low == "powershell.exe":
+        prof = _find_profile_by_guid(plist, "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}")
+        if prof is not None:
+            return prof
+        for p in plist:
+            if not isinstance(p, dict):
+                continue
+            nm = str(p.get("name", "")).lower()
+            cmd = str(p.get("commandline", "")).lower()
+            if "developer" in nm:
+                continue
+            if "powershell.exe" in cmd or nm == "windows powershell":
+                return p
+    elif p_low == "pwsh.exe":
+        prof = _find_profile_by_guid(plist, "{574e775e-420b-563e-8e5b-2669f08543d8}")
+        if prof is not None:
+            return prof
+        for p in plist:
+            if not isinstance(p, dict):
+                continue
+            nm = str(p.get("name", "")).lower()
+            cmd = str(p.get("commandline", "")).lower()
+            if "pwsh" in cmd or nm == "powershell":
+                return p
+    elif p_low == "cmd.exe":
+        prof = _find_profile_by_guid(plist, "{0caa0dad-35be-5f56-a8ff-afceeeaa6101}")
+        if prof is not None:
+            return prof
+        for p in plist:
+            if not isinstance(p, dict):
+                continue
+            nm = str(p.get("name", "")).lower()
+            cmd = str(p.get("commandline", "")).lower()
+            if "developer" in nm:
+                continue
+            if "cmd.exe" in cmd or nm == "command prompt":
+                return p
+    elif p_low in ("bash.exe", "mintty.exe"):
+        for p in plist:
+            if isinstance(p, dict) and "git bash" in str(p.get("name", "")).lower():
+                return p
+    elif p_low in ("windowsterminal.exe", "openconsole.exe"):
+        return _find_wsl_wt_profile(current, create_if_missing=False)
+    return None
+
+
+def _shield_non_wsl_profile(prof, baseline_scheme):
+    """Shield a non-WSL profile from inheriting Hyperion wallpaper & colorScheme when `defaults` is active."""
+    sh = {}
+    cur_bg = prof.get("backgroundImage")
+    if not cur_bg or "hyperion" in str(cur_bg).lower():
+        had_bg = ("backgroundImage" in prof) and ("hyperion" not in str(cur_bg or "").lower())
+        sh["bg"] = {"had_key": had_bg, "value": (cur_bg if had_bg else None)}
+        prof["backgroundImage"] = None
+
+    cur_cs = prof.get("colorScheme")
+    if not cur_cs or cur_cs == "Hyperion Carbon":
+        had_cs = ("colorScheme" in prof) and (cur_cs != "Hyperion Carbon")
+        sh["cs"] = {"had_key": had_cs, "value": (cur_cs if had_cs else None)}
+        prof["colorScheme"] = baseline_scheme or "Campbell"
+    return sh
+
+
+def _unshield_non_wsl_profile(prof, sh):
+    """Restore a non-WSL profile's pre-shield backgroundImage & colorScheme (backwards-compatible)."""
+    if not isinstance(sh, dict):
+        return
+    if "bg" in sh or "cs" in sh:
+        if "bg" in sh:
+            b = sh["bg"]
+            if b.get("had_key"):
+                prof["backgroundImage"] = b.get("value")
+            else:
+                prof.pop("backgroundImage", None)
+        if "cs" in sh:
+            c = sh["cs"]
+            if c.get("had_key"):
+                prof["colorScheme"] = c.get("value")
+            else:
+                prof.pop("colorScheme", None)
+    else:
+        if sh.get("had_key"):
+            prof["backgroundImage"] = sh.get("value")
+        else:
+            prof.pop("backgroundImage", None)
+
+
+def _resolve_wt_bg_target(current, wt_profile_id_raw, parent_proc_override=None):
+    """Resolve the exact WT profile object for the active tab using WT_PROFILE_ID or parent-process fallback.
+
+    1. Primary (0ms): matches `$WT_PROFILE_ID` (propagated via WSLENV) directly to its profile in `profiles.list`.
+    2. Fallback (delegated defTerm / pre-WSLENV restart): walks Windows parent chain past wsl.exe to detect
+       `powershell.exe`, `pwsh.exe`, `cmd.exe`, `bash.exe`, or `WindowsTerminal.exe` and targets ONLY that profile.
+    3. Delegated `WSL` launcher (parent = `explorer.exe`): targets `profiles.defaults` while dual-shielding all
+       non-WSL profiles (`backgroundImage: null` + baseline `colorScheme`) so PowerShell/CMD stay 100% vanilla.
     """
     profiles = current.setdefault("profiles", {})
     plist = profiles.setdefault("list", [])
@@ -885,6 +1046,15 @@ def _resolve_wt_bg_target(current, wt_profile_id_raw):
                 plist.append(prof)
         if prof is not None:
             return f"profile:{guid_norm}", prof, guid_norm
+
+    parent_proc = parent_proc_override if parent_proc_override is not None else _detect_wt_parent_process()
+    if parent_proc:
+        prof = _find_profile_for_parent_proc(current, parent_proc)
+        if prof is not None:
+            p_guid = _normalize_wt_guid(prof.get("guid", ""))
+            if p_guid:
+                return f"profile:{p_guid}", prof, p_guid
+
     return "defaults", profiles.setdefault("defaults", {}), ""
 
 
@@ -900,10 +1070,7 @@ def _restore_target_entry(current, target_key, entry, remaining_targets):
             prof = _find_profile_by_guid(plist, g_norm)
             if prof is None:
                 continue
-            if sh.get("had_key"):
-                prof["backgroundImage"] = sh.get("value")
-            else:
-                prof.pop("backgroundImage", None)
+            _unshield_non_wsl_profile(prof, sh)
     elif target_key.startswith("profile:"):
         g_norm = target_key.split(":", 1)[1]
         prof = _find_profile_by_guid(plist, g_norm)
@@ -911,13 +1078,19 @@ def _restore_target_entry(current, target_key, entry, remaining_targets):
             _restore_wt_keys(prof, entry.get("saved", {}))
             # If a delegated `defaults` session is still active, re-shield non-WSL profile cleanly
             if "defaults" in remaining_targets and _is_non_wsl_profile(prof):
-                cur_bg = prof.get("backgroundImage")
-                if not cur_bg or "hyperion" in str(cur_bg).lower():
-                    shielded = remaining_targets["defaults"].setdefault("shielded", {})
-                    if g_norm not in shielded:
-                        had_key = ("backgroundImage" in prof) and ("hyperion" not in str(cur_bg or "").lower())
-                        shielded[g_norm] = {"had_key": had_key, "value": (cur_bg if had_key else None)}
-                    prof["backgroundImage"] = None
+                def_saved = remaining_targets["defaults"].get("saved", {})
+                baseline_scheme = def_saved.get("colorScheme") or "Campbell"
+                shielded = remaining_targets["defaults"].setdefault("shielded", {})
+                if g_norm not in shielded:
+                    sh = _shield_non_wsl_profile(prof, baseline_scheme)
+                    if sh:
+                        shielded[g_norm] = sh
+                else:
+                    sh = shielded[g_norm]
+                    if "bg" in sh or "had_key" in sh:
+                        prof["backgroundImage"] = None
+                    if "cs" in sh:
+                        prof["colorScheme"] = baseline_scheme
 
 
 def _prune_and_restore_dead_targets(current, state):
@@ -1006,14 +1179,21 @@ def cmd_wt_bg(args):
 
             if target_key not in targets:
                 saved = _snapshot_wt_keys(target_obj)
-                # If a delegated `defaults` session had shielded this profile with temporary null, keep true baseline
+                # If a delegated `defaults` session had shielded this profile, keep true pre-shield baseline
                 if target_guid and "defaults" in targets:
                     sh_map = targets["defaults"].get("shielded") or {}
                     if target_guid in sh_map:
                         sh = sh_map[target_guid]
-                        saved["backgroundImage"] = sh.get("value") if sh.get("had_key") else None
+                        if "bg" in sh or "cs" in sh:
+                            if "bg" in sh:
+                                saved["backgroundImage"] = sh["bg"].get("value") if sh["bg"].get("had_key") else None
+                            if "cs" in sh:
+                                saved["colorScheme"] = sh["cs"].get("value") if sh["cs"].get("had_key") else None
+                        else:
+                            saved["backgroundImage"] = sh.get("value") if sh.get("had_key") else None
                 entry = {"sessions": {}, "saved": saved}
                 if target_key == "defaults":
+                    baseline_scheme = saved.get("colorScheme") or "Campbell"
                     shielded = {}
                     for prof in current.get("profiles", {}).get("list", []):
                         if not isinstance(prof, dict) or not _is_non_wsl_profile(prof):
@@ -1021,11 +1201,9 @@ def cmd_wt_bg(args):
                         g_norm = _normalize_wt_guid(prof.get("guid", ""))
                         if not g_norm or f"profile:{g_norm}" in targets:
                             continue
-                        cur_bg = prof.get("backgroundImage")
-                        if not cur_bg or "hyperion" in str(cur_bg).lower():
-                            had_key = ("backgroundImage" in prof) and ("hyperion" not in str(cur_bg or "").lower())
-                            shielded[g_norm] = {"had_key": had_key, "value": (cur_bg if had_key else None)}
-                            prof["backgroundImage"] = None
+                        sh = _shield_non_wsl_profile(prof, baseline_scheme)
+                        if sh:
+                            shielded[g_norm] = sh
                     entry["shielded"] = shielded
                 targets[target_key] = entry
 
@@ -2499,6 +2677,8 @@ def cmd_repair(args):
         if wp and not check_only:
             if remove_windows_wsl_handoff(wp):
                 repairs.append("Removed legacy PowerShell/CMD/Start Menu handoff wrappers")
+            if _ensure_wslenv_wt_vars():
+                repairs.append("Added WT_PROFILE_ID:WT_SESSION to Windows User WSLENV for per-profile WT isolation")
         if wt_s:
             try:
                 cur_wt = json.loads(strip_jsonc(wt_s.read_text(encoding="utf-8-sig")))

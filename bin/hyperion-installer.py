@@ -1070,7 +1070,32 @@ def configure_windows_terminal(ui, repo_dir, win_paths, backup_dir, update_cb, s
         except Exception:
             pass
 
-    return "Hyperion Carbon + Nerd Font + live session BG ready (PowerShell/CMD stay clean at rest)"
+        # Ensure Windows User WSLENV passes WT_PROFILE_ID & WT_SESSION into WSL for per-profile BG isolation
+        try:
+            wslenv_ps = """
+$ProgressPreference = 'SilentlyContinue'
+$cur = [Environment]::GetEnvironmentVariable('WSLENV', 'User')
+$parts = @()
+if ($cur) { $parts = @($cur -split ':' | Where-Object { $_.Trim() -ne '' }) }
+$seen = @{}
+foreach ($p in $parts) { $seen[($p -split '/')[0].ToUpperInvariant()] = $true }
+$changed = $false
+foreach ($v in @('WT_PROFILE_ID', 'WT_SESSION')) {
+    if (-not $seen.ContainsKey($v)) {
+        $parts += $v
+        $seen[$v] = $true
+        $changed = $true
+    }
+}
+if ($changed) {
+    [Environment]::SetEnvironmentVariable('WSLENV', ($parts -join ':'), 'User')
+}
+"""
+            run_powershell(wslenv_ps, timeout=10)
+        except Exception:
+            pass
+
+    return "Hyperion Carbon + Nerd Font + per-profile live BG ready (PowerShell/CMD stay clean)"
 
 
 def export_linux_terminal_themes(ui, conf_dir, repo_dir, update_cb):
