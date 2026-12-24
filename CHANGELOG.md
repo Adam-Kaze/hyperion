@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [1.1.0] - 2026-12-23
 
-Universal Multi-Distro Selective Installer, Strict CLI Separation, Zero-Leak Dedicated Stealth Tab & Multi-User/Root Support.
+Universal Multi-Distro Selective Installer, Strict CLI Separation, Unified Same-Tab Session-Scoped Live Background & Multi-User/Root Support.
 
 ### Added
 
@@ -20,20 +20,22 @@ Universal Multi-Distro Selective Installer, Strict CLI Separation, Zero-Leak Ded
   - `hyperion doctor --fix` *(alias `hyperion repair [--check|--fix-deps|--full]`)* — dedicated zero-network local environment sync & self-repair engine (handles `Ubuntu 24.04 -> 26.04`, `Ubuntu -> Kali/CachyOS`, `bash -> fish/zsh`, permissions, Starship isolation, and terminal reconfig).
   - `hyperion update` — pure read-only GitHub upstream check (mirrors `sudo apt update`; never mutates local configs).
   - `hyperion upgrade [-y|--force|--full]` — installs detected upstream updates with an interactive confirmation prompt (or unattended `-y`), supporting `hyperion update && hyperion upgrade -y` while preserving `hyperion.env`, vaults, and stealth isolation.
-- **Mode Stealth OFF Multi-User, `root` & Windows Launcher Handoff (`bin/hyperion-installer.py`, `bin/hyperion`, `bin/hyperion-launch.sh`):**
+- **Unified Same-Tab Session-Scoped Live Background (`bin/hyperion-launch.sh`, `bin/hyperion`, `bin/hyperion-installer.py`):**
+  - Keeps Windows Terminal `settings.json` clean at rest (PowerShell, CMD, and decoy WSL stay 100% vanilla black with zero leaked wallpaper).
+  - On Hyperion launch in **the same tab** (whether via `wsl` from PowerShell/CMD/Start Menu, `wsl -u root`, or `wsl -u <Operator>` after passphrase), activates `Hyperion-BG.jpg` (default opacity **`0.28` / `28%`**) + `Hyperion Carbon` live in `<15 ms` via cached Windows paths with multi-tab session refcounting, and restores exact pre-session defaults + wipes scrollback on `exit`.
+  - Automatically cleans any legacy PowerShell/CMD/Start Menu handoff wrappers or orphaned profiles during `hyperion doctor --fix`, `hyperion stealth on`, or `uninstall`.
+- **Mode Stealth OFF Multi-User & `root` Support (`bin/hyperion-installer.py`, `bin/hyperion-launch.sh`):**
   - Installs root-owned shared runtime (`/usr/local/bin/hyperion*` + `/etc/hyperion/`, `root:root`, `chmod 755`/`644`) with strictly TTY-guarded hooks in `/etc/bash.bashrc` and `/root/.bashrc` so `wsl -u root` and other WSL accounts load Hyperion cleanly without touching `/home/<operator>`.
-  - Adds static generic `"WSL"` Windows Terminal profile (`commandline: "wsl.exe"`), user Start Menu launcher **`Hyperion WSL.lnk`** (`wt.exe -p "<active_distro>"`, with optional backed-up handoff of existing user WSL shortcuts), PowerShell `$PROFILE` (`5.1` & `7+`, OneDrive `MyDocuments`-aware) interactive `wsl` tab handoff (passes `-u`, `-e`, `--exec`, `--`, `-l`, `--status`, `--shutdown`, and pipes/redirects directly to `System32\wsl.exe`), and safe interactive CMD `doskey` shim (`HKCU\...\Command Processor\AutoRun`, guarded so `cmd /c` and `.bat` scripts are never affected).
-  - Automatically removes all `/etc/hyperion`, `/root/.bashrc`, Start Menu shortcuts, PowerShell `$PROFILE` hooks, CMD `AutoRun` shims, and orphaned `STEALTH_PROFILE_GUID` entries when Stealth Mode is enabled or uninstalled (zero OPSEC traces).
-- **Zero-Leak Dedicated Stealth Tab & Case-Sensitive Auth (`bin/hyperion-gate`, `bin/hyperion`):**
-  - In Stealth ON inside Windows Terminal, `hyperion-gate` registers a temporary hidden WT profile and launches Hyperion in a dedicated tab via `wt.exe` (0% wallpaper leak to open PowerShell, CMD, Azure Cloud Shell, Visual Studio Developer Prompt, or Git Bash tabs), removing the hidden profile and locking all vaults automatically on exit (with automatic in-place fallback outside WT).
-  - Full case-sensitive operator verification (`Kaze` ≠ `kaze`) supporting both direct `wsl -u <Operator>` login-gate and `wsl -u <Operator> <keyword>`.
+  - Automatically removes all `/etc/hyperion` and `/root/.bashrc` hooks when Stealth Mode is enabled (zero OPSEC traces).
+- **Lean Case-Sensitive Stealth Auth Gate (`bin/hyperion-gate`, `bin/hyperion`):**
+  - Full case-sensitive operator verification (`Kaze` ≠ `kaze`) supporting both direct `wsl -u <Operator>` login-gate and `wsl -u <Operator> <keyword>` right inside the same tab, with automatic vault lock & clean exit.
 - **Native Linux Terminal Themes & Void/Immutable OS Support (`bin/hyperion-installer.py`, `install.sh`):**
   - Added selective themes for **Konsole** (KDE/CachyOS), **WezTerm**, and **Foot** alongside Kitty, Alacritty, and Ghostty, plus live Kitty background reload in `hyperion bg`.
   - Added `xbps-install` (Void Linux) support, rolling-release-safe `pacman` handling (zero partial upgrades), and graceful user-space mode for Immutable OSes (Fedora Silverblue, Bazzite, SteamOS, NixOS).
 
 ### Fixed
 
-- **All-WSL Windows Terminal Profile Sync & Smart `defaultProfile`:** Applies `Hyperion Carbon` + wallpaper across **all WSL profiles** (including generic `WSL`, deterministic `uuid5` UTF-16LE active distro GUID, and fuzzy-matched Store profiles like `Ubuntu 26.04.1 LTS`) while keeping `profiles.defaults` and non-WSL Windows apps untouched; automatically updates stale WSL `defaultProfile` (e.g. `Ubuntu-24.04 -> Ubuntu-26.04`) and backs up both `settings.json` (with capped rotation) and `Hyperion-BG.jpg` before any overwrite.
+- **Clean Session-Scoped Background & Backups:** Eliminated fragile static multi-distro profile matching conflicts in favor of instant session-scoped activation/restore in the same tab (works identically across `Ubuntu-24.04`, `Ubuntu-26.04`, `Kali`, `PowerShell`, `CMD`, and `wsl.exe` launchers), backing up `settings.json` (`settings.json.hyperion-orig` + capped 5 snapshots) and `Hyperion-BG.jpg` before any overwrite.
 - **Starship `scan_timeout` Warning When Launching WSL from Windows System Folders:** Auto-switches cwd to `$HOME` when starting from `/mnt/<drive>/Windows/...` (e.g. Admin PowerShell `C:\Windows\System32`) or root `/mnt/<drive>/Users/<user>` (preserving deeper Windows project folders), raises `scan_timeout` to `30` ms, and exports `STARSHIP_LOG=error` across Bash/Zsh/Fish.
 - **Zero-Mutation Starship Isolation:** Moved Hyperion's Starship config to `~/.config/hyperion/starship.toml` via session-scoped `STARSHIP_CONFIG` so distro-managed `~/.config/starship.toml` files (CachyOS/Garuda) are never overwritten or broken on distro upgrades.
 - **Cross-Distro Runtime Probes & TrueColor:** Replaced Debian-specific `hostname -I` dependency with distro-agnostic `ip -4 addr` + stdlib UDP socket probe (works off-grid & on Arch/CachyOS/Alpine); prioritized live hostname over `install.meta`; expanded `tmux` TrueColor to `,*:Tc` / `,*:RGB` for all modern terminals; added Wayland (`WAYLAND_DISPLAY`) vs X11 (`DISPLAY`) clipboard awareness (`wl-clipboard` → `xclip` → `xsel`); added `eza` → `lsd` → GNU `ls` → POSIX/BusyBox `ls` fallback chain.

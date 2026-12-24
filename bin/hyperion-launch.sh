@@ -18,15 +18,6 @@ else
     HYPERION_CONF_DIR="$HOME/.config/hyperion"
 fi
 
-# Notify waiting hyperion-gate parent when launched inside a dedicated Windows Terminal stealth tab
-if [ -n "${HYPERION_GATE_SENTINEL:-}" ]; then
-    printf '%s\n' "$$" > "${HYPERION_GATE_SENTINEL}.started" 2>/dev/null || true
-    _hyperion_signal_gate_done() {
-        printf 'done\n' > "${HYPERION_GATE_SENTINEL}.done" 2>/dev/null || true
-    }
-    trap '_hyperion_signal_gate_done' EXIT HUP TERM
-fi
-
 if [ -f "$HYPERION_CONF_DIR/hyperion.env" ]; then
     set -a
     # shellcheck disable=SC1090
@@ -45,6 +36,29 @@ fi
 _cwd_low=$(printf '%s' "$PWD" | tr '[:upper:]' '[:lower:]')
 if [[ "$_cwd_low" =~ ^/mnt/[a-z]/windows(/.*)?$ ]] || [[ "$_cwd_low" =~ ^/mnt/[a-z]/users(/[^/]+)?/?$ ]]; then
     cd "$HOME" 2>/dev/null || true
+fi
+
+SESSION="hyperion-$$"
+export HYPERION_SESSION_ID="$SESSION"
+
+# Session-scoped live Windows Terminal background (same tab, zero leak when idle, multi-tab refcounted)
+_HYPERION_WT_BG_ACTIVE=0
+_hyperion_cleanup_wt_bg() {
+    if [ "$_HYPERION_WT_BG_ACTIVE" -eq 1 ] && [ -x "$HYPERION_BIN_DIR/hyperion" ]; then
+        _HYPERION_WT_BG_ACTIVE=0
+        "$HYPERION_BIN_DIR/hyperion" _wt-bg off "$SESSION" >/dev/null 2>&1 || true
+    fi
+}
+
+if [ -n "${WSL_DISTRO_NAME:-}${WSL_INTEROP:-}" ] && [ -x "$HYPERION_BIN_DIR/hyperion" ]; then
+    "$HYPERION_BIN_DIR/hyperion" _wt-bg on "$SESSION" "$$" >/dev/null 2>&1 || true
+    _HYPERION_WT_BG_ACTIVE=1
+    trap '_hyperion_cleanup_wt_bg' EXIT HUP TERM
+fi
+
+# Clear parent PowerShell/CMD residue cleanly before rendering boot splash in the same tab
+if [ -t 1 ]; then
+    printf '\033[2J\033[H'
 fi
 
 # Auto-skip heavy 60 FPS boot splash on headless SSH unless explicitly forced
@@ -84,8 +98,6 @@ fi
 TMUX_SOCK="${HYPERION_TMUX_SOCKET:-hyperion}"
 TMUX_BIN=(tmux -L "$TMUX_SOCK")
 
-SESSION="hyperion-$$"
-export HYPERION_SESSION_ID="$SESSION"
 COLS=$(tput cols 2>/dev/null || echo 150)
 LINES=$(tput lines 2>/dev/null || echo 40)
 
@@ -144,6 +156,7 @@ TOP_PANE=$("${TMUX_BIN[@]}" split-window -t "$MAIN_PANE" -v -b -l 15 -P -F "#{pa
 
 "${TMUX_BIN[@]}" attach-session -t "$SESSION"
 RC=$?
+_hyperion_cleanup_wt_bg
 # Wipe boot splash residue, [exited] notice & scrollback so parent shell returns spotless
 printf '\033[?1049l\033[3J\033[2J\033[H\033[0m\033[?25h\033]0;\007'
 exit "$RC"

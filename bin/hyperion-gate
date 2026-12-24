@@ -1,20 +1,13 @@
 #!/usr/bin/env python3
-"""Hyperion Cryptographic Auth Gate for Stealth & Operator Logins."""
+"""Hyperion Cryptographic Auth Gate for Stealth & Operator Logins (same-tab lean flow)."""
 
-import base64
-import datetime
 import getpass
 import hmac
-import json
 import os
-import platform
 import re
-import secrets
-import shutil
 import signal
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 HOME = Path.home()
@@ -23,38 +16,12 @@ ENV_FILE = CONF_DIR / "hyperion.env"
 LOCAL_BIN = HOME / ".local/bin"
 CORE_CIPHER = HOME / ".local/share/.sysdata/.core"
 
-STEALTH_PROFILE_GUID = "{f7a1c0de-4859-5045-5249-4f4e53544c54}"
-HYPERION_CARBON_SCHEME = {
-    "name": "Hyperion Carbon",
-    "background": "#0B0D11",
-    "foreground": "#C9D1D9",
-    "cursorColor": "#E6EDF3",
-    "selectionBackground": "#21262D",
-    "black": "#161B22",
-    "red": "#F85149",
-    "green": "#3FB950",
-    "yellow": "#D29922",
-    "blue": "#6CB6FF",
-    "purple": "#B392F0",
-    "cyan": "#39C5CF",
-    "white": "#B1BAC4",
-    "brightBlack": "#484F58",
-    "brightRed": "#FF7B72",
-    "brightGreen": "#56D364",
-    "brightYellow": "#E3B341",
-    "brightBlue": "#96D0FF",
-    "brightPurple": "#D2A8FF",
-    "brightCyan": "#76E3EA",
-    "brightWhite": "#F0F6FC",
-}
-
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 BDR = "\033[38;2;48;54;61m" if USE_COLOR else ""
 DIM = "\033[38;2;110;118;129m" if USE_COLOR else ""
 WHT = "\033[1;38;2;240;246;252m" if USE_COLOR else ""
 BLU = "\033[38;2;108;182;255m" if USE_COLOR else ""
-GRN = "\033[38;2;86;211;100m" if USE_COLOR else ""
 AMB = "\033[38;2;227;179;65m" if USE_COLOR else ""
 RED = "\033[38;2;248;81;73m" if USE_COLOR else ""
 RST = "\033[0m" if USE_COLOR else ""
@@ -77,329 +44,16 @@ def render_box(title, rows, title_color=WHT, min_inner=52):
     return "\n".join(lines)
 
 
-def is_wsl():
-    if (
-        os.environ.get("WSL_DISTRO_NAME")
-        or os.environ.get("WSL_INTEROP")
-        or os.path.exists("/proc/sys/fs/binfmt_misc/WSLInterop")
-    ):
-        return True
-    try:
-        return "microsoft" in platform.release().lower()
-    except Exception:
-        return False
-
-
-def strip_jsonc(text):
-    out = []
-    i, n, in_str = 0, len(text), False
-    while i < n:
-        ch = text[i]
-        if in_str:
-            out.append(ch)
-            if ch == "\\" and i + 1 < n:
-                out.append(text[i + 1])
-                i += 2
-                continue
-            if ch == '"':
-                in_str = False
-            i += 1
-            continue
-        if ch == '"':
-            in_str = True
-            out.append(ch)
-            i += 1
-        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
-            i += 2
-            while i < n and text[i] != "\n":
-                i += 1
-        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
-            i += 2
-            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
-                i += 1
-            i += 2
-        else:
-            out.append(ch)
-            i += 1
-    cleaned = "".join(out)
-    result = []
-    i, n, in_str = 0, len(cleaned), False
-    while i < n:
-        ch = cleaned[i]
-        if in_str:
-            result.append(ch)
-            if ch == "\\" and i + 1 < n:
-                result.append(cleaned[i + 1])
-                i += 2
-                continue
-            if ch == '"':
-                in_str = False
-            i += 1
-            continue
-        if ch == '"':
-            in_str = True
-            result.append(ch)
-            i += 1
-            continue
-        if ch == ",":
-            j = i + 1
-            while j < n and cleaned[j] in " \t\r\n":
-                j += 1
-            if j < n and cleaned[j] in "}]":
-                i += 1
-                continue
-        result.append(ch)
-        i += 1
-    return "".join(result)
-
-
-def _backup_file_capped(src_path, keep_recent=5):
-    """Always back up settings.json / wallpaper before modifying, keeping original + capped recent snapshots."""
-    try:
-        src = Path(src_path)
-        if not src.is_file():
-            return
-        bak_root = CONF_DIR / "backups"
-        bak_root.mkdir(parents=True, exist_ok=True)
-        orig_bak = bak_root / f"{src.name}.hyperion-orig"
-        if not orig_bak.exists():
-            shutil.copy2(src, orig_bak)
-        ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        snap = bak_root / f"{src.name}.gate-{ts}"
-        shutil.copy2(src, snap)
-        snaps = sorted(bak_root.glob(f"{src.name}.gate-*"))
-        for stale in snaps[:-keep_recent]:
-            stale.unlink(missing_ok=True)
-    except Exception:
-        pass
-
-
-def _find_wt_exe(win_paths=None):
-    cand = shutil.which("wt.exe")
-    if cand:
-        return cand
-    if win_paths and win_paths.get("local_wsl"):
-        p = Path(win_paths["local_wsl"]) / "Microsoft/WindowsApps/wt.exe"
-        if p.is_file():
-            return str(p)
-    return None
-
-
-def _get_win_paths_and_wt():
-    if not is_wsl():
-        return None, None
-    ps = shutil.which("powershell.exe") or "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
-    if not os.path.exists(ps):
-        return None, None
-    script = (
-        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
-        "$u=[Environment]::GetFolderPath('UserProfile');"
-        "$l=[Environment]::GetFolderPath('LocalApplicationData');"
-        "Write-Output \"$u|$l\""
-    )
-    enc = base64.b64encode(script.encode("utf-16le")).decode("ascii")
-    try:
-        res = subprocess.run(
-            [ps, "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
-            capture_output=True, text=True, timeout=8,
-        )
-        if res.returncode != 0 or not res.stdout.strip():
-            return None, None
-        parts = res.stdout.strip().splitlines()[-1].split("|", 1)
-        if len(parts) != 2:
-            return None, None
-        u_win, l_win = parts[0].strip(), parts[1].strip()
-        wslpath = shutil.which("wslpath")
-
-        def to_unix(wp):
-            if wslpath:
-                r = subprocess.run([wslpath, "-u", wp], capture_output=True, text=True)
-                if r.returncode == 0 and r.stdout.strip():
-                    return r.stdout.strip()
-            m = re.match(r"^([A-Za-z]):[\\/](.*)$", wp)
-            return f"/mnt/{m.group(1).lower()}/{m.group(2).replace(chr(92), '/')}" if m else None
-
-        u_wsl, l_wsl = to_unix(u_win), to_unix(l_win)
-        if not u_wsl or not l_wsl:
-            return None, None
-        wt = None
-        for rel in (
-            "Packages/Microsoft.WindowsTerminal_8wekyb3d8bbwe/LocalState/settings.json",
-            "Packages/Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe/LocalState/settings.json",
-            "Microsoft/Windows Terminal/settings.json",
-        ):
-            cand = Path(l_wsl) / rel
-            if cand.exists():
-                wt = cand
-                break
-        return {"user_win": u_win, "user_wsl": u_wsl, "local_win": l_win, "local_wsl": l_wsl}, wt
-    except Exception:
-        return None, None
-
-
-def _read_env_map(core_mount=""):
+def _read_env_map():
     vals = {}
-    for p in (ENV_FILE, Path(core_mount) / "hyperion.env" if core_mount else Path("")):
-        if p and p.is_file():
-            for raw in p.read_text(encoding="utf-8", errors="ignore").splitlines():
-                s = raw.strip()
-                if not s or s.startswith("#") or "=" not in s:
-                    continue
-                k, v = s.split("=", 1)
-                v = v.strip().strip('"').strip("'")
-                vals[k.strip()] = v
+    if ENV_FILE.is_file():
+        for raw in ENV_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = raw.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            vals[k.strip()] = v.strip().strip('"').strip("'")
     return vals
-
-
-def _resolve_stealth_visual(env_map, win_paths):
-    if env_map.get("HYPERION_BG_IMAGE", "").strip().lower() == "off":
-        return None, 0.28
-    bg_win = env_map.get("HYPERION_BG_IMAGE", "").strip()
-    if not bg_win or not re.match(r"^[A-Za-z]:[\\/]", bg_win):
-        wall_wsl = Path(win_paths["user_wsl"]) / "Pictures/Wallpaper/Hyperion-BG.jpg"
-        if not wall_wsl.is_file():
-            local_bg = CONF_DIR / "Hyperion-BG.jpg"
-            if local_bg.is_file():
-                try:
-                    wall_wsl.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(local_bg, wall_wsl)
-                except Exception:
-                    return None, 0.28
-            else:
-                return None, 0.28
-        bg_win = win_paths["user_win"].rstrip("\\") + "\\Pictures\\Wallpaper\\Hyperion-BG.jpg"
-    try:
-        opacity = float(env_map.get("HYPERION_BG_OPACITY", "0.28") or "0.28")
-    except Exception:
-        opacity = 0.28
-    return bg_win, opacity
-
-
-def _wt_upsert_hidden_stealth_profile(wt_settings, bg_win, opacity):
-    """Register a temporary hidden WT profile (0% wallpaper leak to open PowerShell/CMD/Git Bash tabs)."""
-    _backup_file_capped(wt_settings)
-    current = json.loads(strip_jsonc(wt_settings.read_text(encoding="utf-8-sig")))
-
-    schemes = current.setdefault("schemes", [])
-    if not any(isinstance(s, dict) and s.get("name") == "Hyperion Carbon" for s in schemes):
-        schemes.append(dict(HYPERION_CARBON_SCHEME))
-
-    profiles = current.setdefault("profiles", {})
-    plist = profiles.setdefault("list", [])
-    plist[:] = [
-        p for p in plist
-        if not (isinstance(p, dict) and str(p.get("guid", "")).lower() == STEALTH_PROFILE_GUID.lower())
-    ]
-
-    stealth_prof = {
-        "guid": STEALTH_PROFILE_GUID,
-        "hidden": True,
-        "name": "Hyperion",
-        "colorScheme": "Hyperion Carbon",
-        "font": {"face": "JetBrainsMonoNL Nerd Font Mono", "size": 10.5},
-        "cursorShape": "bar",
-        "padding": "8, 8, 8, 8",
-    }
-    if bg_win:
-        stealth_prof.update({
-            "backgroundImage": bg_win,
-            "backgroundImageOpacity": opacity,
-            "backgroundImageAlignment": "center",
-            "backgroundImageStretchMode": "uniformToFill",
-        })
-    plist.append(stealth_prof)
-
-    tmp = wt_settings.with_name("settings.json.hyperion.tmp")
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(current, f, indent=4)
-        f.write("\n")
-    os.replace(tmp, wt_settings)
-
-
-def _wt_remove_hidden_stealth_profile(wt_settings):
-    """Remove temporary hidden stealth profile from settings.json on exit."""
-    try:
-        current = json.loads(strip_jsonc(wt_settings.read_text(encoding="utf-8-sig")))
-        profiles = current.get("profiles", {})
-        plist = profiles.get("list", []) if isinstance(profiles, dict) else []
-        before = len(plist)
-        plist[:] = [
-            p for p in plist
-            if not (isinstance(p, dict) and str(p.get("guid", "")).lower() == STEALTH_PROFILE_GUID.lower())
-        ]
-        if len(plist) != before:
-            tmp = wt_settings.with_name("settings.json.hyperion.tmp")
-            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-                json.dump(current, f, indent=4)
-                f.write("\n")
-            os.replace(tmp, wt_settings)
-    except Exception:
-        pass
-
-
-def _wt_activate_inplace_bg(wt_settings, bg_win, opacity):
-    """Fallback when wt.exe dedicated tab is unavailable: temporary session wallpaper with exact restore."""
-    if not bg_win:
-        return None
-    try:
-        _backup_file_capped(wt_settings)
-        current = json.loads(strip_jsonc(wt_settings.read_text(encoding="utf-8-sig")))
-        profiles = current.setdefault("profiles", {})
-        defaults = profiles.setdefault("defaults", {})
-        saved_keys = {}
-        tracked = (
-            "backgroundImage",
-            "backgroundImageOpacity",
-            "backgroundImageAlignment",
-            "backgroundImageStretchMode",
-            "colorScheme",
-        )
-        for k in tracked:
-            saved_keys[k] = defaults.get(k, None)
-
-        defaults["backgroundImage"] = bg_win
-        defaults["backgroundImageOpacity"] = opacity
-        defaults["backgroundImageAlignment"] = "center"
-        defaults["backgroundImageStretchMode"] = "uniformToFill"
-        schemes = current.setdefault("schemes", [])
-        if not any(isinstance(s, dict) and s.get("name") == "Hyperion Carbon" for s in schemes):
-            schemes.append(dict(HYPERION_CARBON_SCHEME))
-        defaults["colorScheme"] = "Hyperion Carbon"
-
-        tmp = wt_settings.with_name("settings.json.hyperion.tmp")
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(current, f, indent=4)
-            f.write("\n")
-        os.replace(tmp, wt_settings)
-        return ("inplace", wt_settings, saved_keys)
-    except Exception:
-        return None
-
-
-def _wt_restore_session_bg(wt_state):
-    """Clean up dedicated stealth profile or restore exact pre-session defaults on logout."""
-    if not wt_state:
-        return
-    mode = wt_state[0]
-    if mode == "dedicated":
-        _wt_remove_hidden_stealth_profile(wt_state[1])
-        return
-    _, wt_settings, saved_keys = wt_state
-    try:
-        current = json.loads(strip_jsonc(wt_settings.read_text(encoding="utf-8-sig")))
-        defaults = current.setdefault("profiles", {}).setdefault("defaults", {})
-        for k, prev_val in saved_keys.items():
-            if prev_val is None:
-                defaults.pop(k, None)
-            else:
-                defaults[k] = prev_val
-        tmp = wt_settings.with_name("settings.json.hyperion.tmp")
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(current, f, indent=4)
-            f.write("\n")
-        os.replace(tmp, wt_settings)
-    except Exception:
-        pass
 
 
 def read_expected_users():
@@ -408,81 +62,12 @@ def read_expected_users():
     os_u = os.environ.get("USER") or getpass.getuser()
     if os_u:
         allowed.add(os_u.strip())
-    if ENV_FILE.is_file():
-        for raw in ENV_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
-            s = raw.strip()
-            for key in ("HYPERION_STEALTH_OPERATOR=", "HYPERION_USER="):
-                if s.startswith(key):
-                    val = s.split("=", 1)[1].strip().strip('"').strip("'")
-                    if val:
-                        allowed.add(val)
+    env_map = _read_env_map()
+    for key in ("HYPERION_STEALTH_OPERATOR", "HYPERION_USER"):
+        val = env_map.get(key, "").strip()
+        if val:
+            allowed.add(val)
     return allowed
-
-
-def _try_launch_dedicated_wt_tab(win_paths, wt_settings, bg_win, opacity, os_user, core_mount, launch_bin):
-    """Open Hyperion in a dedicated hidden-profile WT tab so PowerShell/CMD tabs stay 100% clean."""
-    wt_exe = _find_wt_exe(win_paths)
-    distro = os.environ.get("WSL_DISTRO_NAME", "").strip()
-    if not wt_exe or not distro or not os.environ.get("WT_SESSION"):
-        return None, None
-
-    try:
-        _wt_upsert_hidden_stealth_profile(wt_settings, bg_win, opacity)
-        # Allow Windows Terminal file watcher to reload settings.json before spawning the tab
-        time.sleep(0.4)
-    except Exception:
-        return None, None
-
-    run_base = Path(f"/run/user/{os.getuid()}/.hws") if hasattr(os, "getuid") and os.path.isdir(f"/run/user/{os.getuid()}") else HOME / ".cache/.hws-run"
-    run_base.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(run_base, 0o700)
-    except Exception:
-        pass
-    sentinel_base = str(run_base / f"gate-{os.getpid()}-{secrets.token_hex(4)}")
-    started_path = Path(f"{sentinel_base}.started")
-    done_path = Path(f"{sentinel_base}.done")
-
-    env_args = [
-        "env",
-        "HYPERION_AUTH_SESSION=1",
-        "HYPERION_STEALTH_BYPASS=1",
-        f"HYPERION_GATE_SENTINEL={sentinel_base}",
-    ]
-    if core_mount:
-        env_args.append(f"HYPERION_CORE_MOUNT={core_mount}")
-
-    wsl_exe = shutil.which("wsl.exe") or "/mnt/c/Windows/System32/wsl.exe"
-    cmd = [
-        wt_exe, "-w", "0", "nt",
-        "--title", "Hyperion",
-        "--profile", STEALTH_PROFILE_GUID,
-        "--", wsl_exe, "-d", distro, "-u", os_user, "--",
-    ] + env_args + [str(launch_bin)]
-
-    try:
-        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception:
-        _wt_remove_hidden_stealth_profile(wt_settings)
-        return None, None
-
-    # Wait up to 4.5s for handshake from the dedicated tab's hyperion-launch.sh
-    child_pid = None
-    deadline = time.monotonic() + 4.5
-    while time.monotonic() < deadline:
-        if started_path.is_file():
-            raw_pid = started_path.read_text(encoding="utf-8", errors="ignore").strip()
-            if raw_pid.isdigit():
-                child_pid = int(raw_pid)
-            break
-        time.sleep(0.15)
-
-    if not started_path.is_file():
-        # Handshake timed out -> fall back to in-place launch cleanly
-        _wt_remove_hidden_stealth_profile(wt_settings)
-        return None, None
-
-    return ("dedicated", wt_settings), (sentinel_base, started_path, done_path, child_pid)
 
 
 def main():
@@ -506,8 +91,7 @@ def main():
     os_user = (os.environ.get("USER") or getpass.getuser() or "operator").strip()
 
     # Enforce strict case-sensitive operator check if configured
-    env_pre = _read_env_map()
-    configured_op = env_pre.get("HYPERION_STEALTH_OPERATOR", "").strip()
+    configured_op = _read_env_map().get("HYPERION_STEALTH_OPERATOR", "").strip()
     if configured_op and not hmac.compare_digest(os_user, configured_op):
         print(f"{RED}[ERROR]{RST} Access denied for account '{os_user}'.", file=sys.stderr)
         return 1
@@ -563,25 +147,12 @@ def main():
         print(f"\n  {RED}Maximum attempts reached. Session locked.{RST}\n")
         return 1
 
-    env_map = _read_env_map(core_mount)
-    win_paths, wt_settings = _get_win_paths_and_wt()
-    bg_win, opacity = _resolve_stealth_visual(env_map, win_paths) if (win_paths and wt_settings) else (None, 0.28)
-
-    wt_state = None
-    sentinel_info = None
     cleaned = {"done": False}
 
     def cleanup():
         if cleaned["done"]:
             return
         cleaned["done"] = True
-        _wt_restore_session_bg(wt_state)
-        if sentinel_info:
-            for p in (sentinel_info[1], sentinel_info[2]):
-                try:
-                    p.unlink(missing_ok=True)
-                except Exception:
-                    pass
         if vault_bin.is_file():
             subprocess.run([str(vault_bin), "lock-all", "--lazy", "--quiet"], check=False)
             if has_core_vault:
@@ -599,46 +170,15 @@ def main():
     if hasattr(signal, "SIGHUP"):
         signal.signal(signal.SIGHUP, handle_term)
 
-    rc = 0
+    env = dict(os.environ)
+    env["HYPERION_AUTH_SESSION"] = "1"
+    env["HYPERION_STEALTH_BYPASS"] = "1"
+    if core_mount:
+        env["HYPERION_CORE_MOUNT"] = core_mount
+
+    # Launch Hyperion right in THIS SAME TAB (hyperion-launch.sh activates live WT bg & restores it on exit)
     try:
-        # Mode A (Zero-Leak): Open dedicated hidden-profile WT tab when running inside Windows Terminal
-        if wt_settings and env_map.get("HYPERION_STEALTH_INPLACE_BG", "0") != "1":
-            wt_state, sentinel_info = _try_launch_dedicated_wt_tab(
-                win_paths, wt_settings, bg_win, opacity, os_user, core_mount, launch_bin
-            )
-
-        if wt_state and wt_state[0] == "dedicated" and sentinel_info:
-            _, _, done_path, child_pid = sentinel_info
-            print(f"\n  {GRN}✓{RST} {WHT}Stealth session active in dedicated tab{RST} {DIM}(PowerShell/CMD tabs untouched · waiting for exit){RST}")
-            while True:
-                if done_path.is_file():
-                    break
-                if child_pid and not os.path.exists(f"/proc/{child_pid}"):
-                    break
-                time.sleep(0.35)
-        else:
-            # Mode B (Fallback / Native Linux / Non-WT): Launch in-place in current terminal
-            if wt_settings and bg_win:
-                wt_state = _wt_activate_inplace_bg(wt_settings, bg_win, opacity)
-
-            env = dict(os.environ)
-            env["HYPERION_AUTH_SESSION"] = "1"
-            env["HYPERION_STEALTH_BYPASS"] = "1"
-            if core_mount:
-                env["HYPERION_CORE_MOUNT"] = core_mount
-
-            # Avoid starting on slow Windows NTFS (/mnt/c/Windows|Users root) inherited from PowerShell
-            try:
-                cur_cwd = os.getcwd().lower()
-                if operator_mode and (
-                    re.match(r"^/mnt/[a-z]/windows(/.*)?$", cur_cwd)
-                    or re.match(r"^/mnt/[a-z]/users(/[^/]+)?/?$", cur_cwd)
-                ):
-                    os.chdir(str(HOME))
-            except Exception:
-                pass
-
-            rc = subprocess.run([str(launch_bin)], env=env).returncode
+        rc = subprocess.run([str(launch_bin)], env=env).returncode
     finally:
         cleanup()
 

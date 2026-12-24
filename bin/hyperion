@@ -28,6 +28,30 @@ STEALTH_PROFILE_GUID = "{f7a1c0de-4859-5045-5249-4f4e53544c54}"
 WSL_GENERIC_PROFILE_GUID = "{a92d8f44-4859-5045-5249-4f4e57534c01}"
 PS_HOOK_START = "# >>> hyperion wsl handoff >>>"
 PS_HOOK_END = "# <<< hyperion wsl handoff <<<"
+DEFAULT_BG_OPACITY = 0.28
+HYPERION_CARBON_SCHEME = {
+    "name": "Hyperion Carbon",
+    "background": "#0B0D11",
+    "foreground": "#C9D1D9",
+    "cursorColor": "#E6EDF3",
+    "selectionBackground": "#21262D",
+    "black": "#161B22",
+    "red": "#F85149",
+    "green": "#3FB950",
+    "yellow": "#D29922",
+    "blue": "#6CB6FF",
+    "purple": "#B392F0",
+    "cyan": "#39C5CF",
+    "white": "#B1BAC4",
+    "brightBlack": "#484F58",
+    "brightRed": "#FF7B72",
+    "brightGreen": "#56D364",
+    "brightYellow": "#E3B341",
+    "brightBlue": "#96D0FF",
+    "brightPurple": "#D2A8FF",
+    "brightCyan": "#76E3EA",
+    "brightWhite": "#F0F6FC",
+}
 NON_WSL_PROFILE_KEYWORDS = (
     "powershell", "pwsh", "command prompt", "cmd", "azure", "cloud shell",
     "developer command", "developer powershell", "git bash", "mingw", "msys", "cygwin", "anaconda",
@@ -40,6 +64,8 @@ ENV_FILE = CONF_DIR / "hyperion.env"
 WS_FILE = CONF_DIR / "workspaces.conf"
 META_FILE = CONF_DIR / "install.meta"
 UPDATE_STATE_FILE = CONF_DIR / "update-state.json"
+WIN_PATHS_CACHE = CONF_DIR / ".win-paths.json"
+WT_BG_STATE_FILE = HOME / ".cache/hyperion/wt-bg-state.json"
 VER_FILE = CONF_DIR / "VERSION"
 LOCAL_BIN = HOME / ".local/bin"
 
@@ -654,95 +680,250 @@ def _backup_wallpaper_if_exists(dst_path, backup_dir):
         pass
 
 
+def _get_cached_win_wt():
+    """Fast (<1ms) Windows profile & settings.json lookup with transparent fallback to PowerShell."""
+    if WIN_PATHS_CACHE.is_file():
+        try:
+            cached = json.loads(WIN_PATHS_CACHE.read_text(encoding="utf-8"))
+            wt_p = Path(cached.get("wt_settings", ""))
+            if cached.get("user_win") and cached.get("user_wsl") and wt_p.is_file():
+                return cached, wt_p
+        except Exception:
+            pass
+    wp = _get_win_profile_paths()
+    wt_s = _find_wt_settings(wp)
+    if wp and wt_s:
+        try:
+            CONF_DIR.mkdir(parents=True, exist_ok=True)
+            data = dict(wp)
+            data["wt_settings"] = str(wt_s)
+            with open(WIN_PATHS_CACHE, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(data, f, indent=2)
+                f.write("\n")
+        except Exception:
+            pass
+    return wp, wt_s
+
+
+def _prune_live_wt_sessions(sessions):
+    live = {}
+    for sid, pid in (sessions or {}).items():
+        try:
+            pid_i = int(pid)
+            if pid_i > 0 and (os.path.exists(f"/proc/{pid_i}") or not os.path.isdir("/proc")):
+                live[str(sid)] = pid_i
+        except Exception:
+            continue
+    return live
+
+
+def _load_wt_bg_state():
+    if not WT_BG_STATE_FILE.is_file():
+        return None
+    try:
+        return json.loads(WT_BG_STATE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _save_wt_bg_state(state):
+    WT_BG_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(WT_BG_STATE_FILE.parent, 0o700)
+    except Exception:
+        pass
+    tmp = WT_BG_STATE_FILE.with_name("wt-bg-state.tmp")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(state, f, indent=2)
+        f.write("\n")
+    try:
+        os.chmod(tmp, 0o600)
+    except Exception:
+        pass
+    os.replace(tmp, WT_BG_STATE_FILE)
+
+
+def cmd_wt_bg(args):
+    """Internal fast (<15ms) session-scoped Windows Terminal live background toggle with multi-tab refcounting."""
+    if not args or args[0] not in ("on", "off"):
+        return 1
+    action = args[0]
+    session_id = args[1] if len(args) >= 2 else f"hyperion-{os.getppid()}"
+    pid = int(args[2]) if (len(args) >= 3 and args[2].isdigit()) else os.getppid()
+
+    if not is_wsl():
+        return 0
+
+    win_paths, wt_settings = _get_cached_win_wt()
+    if not win_paths or not wt_settings or not wt_settings.is_file():
+        return 0
+
+    tracked_keys = (
+        "backgroundImage",
+        "backgroundImageOpacity",
+        "backgroundImageAlignment",
+        "backgroundImageStretchMode",
+        "colorScheme",
+    )
+
+    state = _load_wt_bg_state() or {}
+    sessions = _prune_live_wt_sessions(state.get("sessions", {}))
+
+    if action == "on":
+        env_map = parse_env_file(ENV_FILE)
+        core_mnt = os.environ.get("HYPERION_CORE_MOUNT", "").strip()
+        if core_mnt and (Path(core_mnt) / "hyperion.env").is_file():
+            env_map.update(parse_env_file(Path(core_mnt) / "hyperion.env"))
+
+        bg_raw = env_map.get("HYPERION_BG_IMAGE", "").strip()
+        bg_disabled = bg_raw.lower() == "off"
+        bg_win = ""
+        if not bg_disabled:
+            if bg_raw and re.match(r"^[A-Za-z]:[\\/]", bg_raw):
+                bg_win = bg_raw
+            else:
+                wall_wsl = Path(win_paths["user_wsl"]) / "Pictures/Wallpaper/Hyperion-BG.jpg"
+                if not wall_wsl.is_file():
+                    local_bg = CONF_DIR / "Hyperion-BG.jpg"
+                    if not local_bg.is_file():
+                        local_bg = Path("/etc/hyperion/Hyperion-BG.jpg")
+                    if local_bg.is_file():
+                        try:
+                            wall_wsl.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(local_bg, wall_wsl)
+                        except Exception:
+                            pass
+                if wall_wsl.is_file():
+                    bg_win = win_paths["user_win"].rstrip("\\") + "\\Pictures\\Wallpaper\\Hyperion-BG.jpg"
+
+        try:
+            opacity = float(env_map.get("HYPERION_BG_OPACITY", str(DEFAULT_BG_OPACITY)) or DEFAULT_BG_OPACITY)
+        except Exception:
+            opacity = DEFAULT_BG_OPACITY
+
+        try:
+            current = json.loads(strip_jsonc(wt_settings.read_text(encoding="utf-8-sig")))
+        except Exception:
+            return 0
+
+        profiles = current.setdefault("profiles", {})
+        defaults = profiles.setdefault("defaults", {})
+
+        # Capture exact pre-Hyperion defaults ONLY when transitioning 0 -> 1 active session
+        if not sessions or "saved_defaults" not in state:
+            ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            try:
+                _backup_wt_settings(wt_settings, CONF_DIR / "backups" / ts)
+            except Exception:
+                pass
+            saved = {}
+            for k in tracked_keys:
+                val = defaults.get(k, None)
+                # Never snapshot a leaked Hyperion value as the "vanilla" baseline
+                if k == "backgroundImage" and "hyperion" in str(val or "").lower():
+                    val = None
+                if k == "colorScheme" and val == "Hyperion Carbon":
+                    val = None
+                saved[k] = val
+            state["saved_defaults"] = saved
+
+        schemes = current.setdefault("schemes", [])
+        if not any(isinstance(s, dict) and s.get("name") == "Hyperion Carbon" for s in schemes):
+            schemes.append(dict(HYPERION_CARBON_SCHEME))
+
+        defaults["colorScheme"] = "Hyperion Carbon"
+        if bg_disabled or not bg_win:
+            defaults.pop("backgroundImage", None)
+        else:
+            defaults["backgroundImage"] = bg_win
+            defaults["backgroundImageOpacity"] = opacity
+            defaults["backgroundImageAlignment"] = "center"
+            defaults["backgroundImageStretchMode"] = "uniformToFill"
+
+        tmp_path = wt_settings.with_name("settings.json.hyperion.tmp")
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(current, f, indent=4)
+            f.write("\n")
+        os.replace(tmp_path, wt_settings)
+
+        sessions[session_id] = pid
+        state["sessions"] = sessions
+        state["wt_settings"] = str(wt_settings)
+        _save_wt_bg_state(state)
+        return 0
+
+    # action == "off"
+    sessions.pop(session_id, None)
+    if sessions:
+        state["sessions"] = sessions
+        _save_wt_bg_state(state)
+        return 0
+
+    # Last Hyperion session exited -> immediately restore exact pre-session defaults so PowerShell/CMD return clean
+    saved = state.get("saved_defaults", {k: None for k in tracked_keys})
+    try:
+        current = json.loads(strip_jsonc(wt_settings.read_text(encoding="utf-8-sig")))
+        defaults = current.setdefault("profiles", {}).setdefault("defaults", {})
+        for k in tracked_keys:
+            prev_val = saved.get(k, None)
+            if prev_val is None:
+                defaults.pop(k, None)
+            else:
+                defaults[k] = prev_val
+        tmp_path = wt_settings.with_name("settings.json.hyperion.tmp")
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(current, f, indent=4)
+            f.write("\n")
+        os.replace(tmp_path, wt_settings)
+    except Exception:
+        pass
+    WT_BG_STATE_FILE.unlink(missing_ok=True)
+    return 0
+
+
 def update_wt_background(settings_path, backup_dir, bg_win_path=None, opacity=None, disable=False):
+    """Apply background/opacity live if inside an active Hyperion session; keep PowerShell/CMD spotless at rest."""
     raw_text = settings_path.read_text(encoding="utf-8-sig")
     current = json.loads(strip_jsonc(raw_text))
+
+    state = _load_wt_bg_state()
+    live_sessions = _prune_live_wt_sessions((state or {}).get("sessions", {}))
+    in_live_session = bool(
+        os.environ.get("TMUX")
+        or os.environ.get("HYPERION_AUTH_SESSION") == "1"
+        or live_sessions
+    )
+
+    if not in_live_session:
+        # At rest: do NOT leak wallpaper onto PowerShell/CMD; hyperion.env already stores the updated preference
+        eff_op = opacity if opacity is not None else DEFAULT_BG_OPACITY
+        return (None if disable else bg_win_path), eff_op
 
     _backup_wt_settings(settings_path, backup_dir)
 
     profiles = current.setdefault("profiles", {})
     defaults = profiles.setdefault("defaults", {})
-    plist = profiles.setdefault("list", [])
-    in_stealth_session = os.environ.get("HYPERION_AUTH_SESSION") == "1"
 
-    targets = []
-    if in_stealth_session:
-        # Prefer dedicated hidden stealth profile if active (0% leak to PowerShell/CMD tabs)
-        stealth_prof = next(
-            (p for p in plist if isinstance(p, dict) and str(p.get("guid", "")).lower() == STEALTH_PROFILE_GUID.lower()),
-            None,
-        )
-        targets = [stealth_prof] if stealth_prof is not None else [defaults]
-    else:
-        # Normal non-stealth mode: clean any leaked Hyperion wallpaper from defaults & purge orphaned stealth profiles
-        if isinstance(defaults, dict) and "hyperion" in str(defaults.get("backgroundImage", "")).lower():
-            defaults.pop("backgroundImage", None)
-            defaults.pop("backgroundImageOpacity", None)
-            defaults.pop("backgroundImageAlignment", None)
-            defaults.pop("backgroundImageStretchMode", None)
-        if isinstance(defaults, dict) and defaults.get("colorScheme") == "Hyperion Carbon":
-            defaults.pop("colorScheme", None)
-        plist[:] = [
-            p for p in plist
-            if not (isinstance(p, dict) and str(p.get("guid", "")).strip().lower() == STEALTH_PROFILE_GUID.lower())
-        ]
-        # Ensure static generic 'WSL' profile (commandline: wsl.exe) exists for raw wsl.exe launches
-        has_generic_wsl = any(
-            isinstance(p, dict) and not _is_non_wsl_profile(p) and (
-                str(p.get("name", "")).strip().lower() == "wsl"
-                or str(p.get("commandline", "")).strip().lower() in ("wsl.exe", "wsl")
-                or str(p.get("guid", "")).strip().lower() == WSL_GENERIC_PROFILE_GUID.lower()
-            )
-            for p in plist
-        )
-        if not has_generic_wsl:
-            plist.append({
-                "guid": WSL_GENERIC_PROFILE_GUID,
-                "hidden": False,
-                "name": "WSL",
-                "commandline": "wsl.exe",
-            })
-        active_prof = _find_wsl_wt_profile(current, create_if_missing=True)
-        targets = [p for p in plist if _is_wsl_wt_profile(p)]
-        if active_prof is not None and active_prof not in targets:
-            targets.append(active_prof)
-        if not targets:
-            targets = [defaults]
-        # Auto-update stale WSL defaultProfile (e.g. Ubuntu-24.04 -> Ubuntu-26.04)
-        if active_prof is not None and active_prof.get("guid"):
-            cur_def = str(current.get("defaultProfile", "")).strip().lower()
-            cur_def_is_wsl = any(
-                isinstance(p, dict) and str(p.get("guid", "")).strip().lower() == cur_def and _is_wsl_wt_profile(p)
-                for p in plist
-            )
-            if cur_def_is_wsl and cur_def != active_prof["guid"].lower():
-                current["defaultProfile"] = active_prof["guid"]
-
-    for target in targets:
-        if disable:
-            target.pop("backgroundImage", None)
-        elif bg_win_path is not None:
-            target["backgroundImage"] = bg_win_path
-            target.setdefault("backgroundImageAlignment", "center")
-            target.setdefault("backgroundImageStretchMode", "uniformToFill")
-            target.setdefault("backgroundImageOpacity", 0.28)
-        if opacity is not None:
-            target["backgroundImageOpacity"] = opacity
-
-    if disable and not in_stealth_session and isinstance(defaults, dict) and "hyperion" in str(defaults.get("backgroundImage", "")).lower():
+    if disable:
         defaults.pop("backgroundImage", None)
+    elif bg_win_path is not None:
+        defaults["backgroundImage"] = bg_win_path
+        defaults.setdefault("backgroundImageAlignment", "center")
+        defaults.setdefault("backgroundImageStretchMode", "uniformToFill")
+        defaults.setdefault("backgroundImageOpacity", DEFAULT_BG_OPACITY)
+    if opacity is not None:
+        defaults["backgroundImageOpacity"] = opacity
 
     tmp_path = settings_path.with_name("settings.json.hyperion.tmp")
     with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
         json.dump(current, f, indent=4)
         f.write("\n")
     os.replace(tmp_path, settings_path)
-    primary = targets[0]
-    return primary.get("backgroundImage"), primary.get("backgroundImageOpacity")
+    return defaults.get("backgroundImage"), defaults.get("backgroundImageOpacity")
 
 
 def strip_wt_background(settings_path, backup_dir):
-    """Remove Hyperion wallpaper, theme & temporary stealth profile from WT settings.json cleanly."""
+    """Clean Hyperion wallpaper, theme & any legacy temporary profiles from WT settings.json."""
     raw_text = settings_path.read_text(encoding="utf-8-sig")
     current = json.loads(strip_jsonc(raw_text))
 
@@ -752,7 +933,7 @@ def strip_wt_background(settings_path, backup_dir):
     plist = profiles.get("list", []) if isinstance(profiles, dict) else []
     changed = False
 
-    # Remove temporary hidden stealth profile (even after forced X/crash) & our auto-created generic WSL profile
+    # Remove any legacy temporary/static profiles
     before_len = len(plist)
     drop_guids = {STEALTH_PROFILE_GUID.lower(), WSL_GENERIC_PROFILE_GUID.lower()}
     plist[:] = [
@@ -762,32 +943,37 @@ def strip_wt_background(settings_path, backup_dir):
     if len(plist) != before_len:
         changed = True
 
-    targets = []
-    if isinstance(profiles.get("defaults"), dict):
-        targets.append(profiles["defaults"])
-    # Clean ALL WSL profiles + any profile carrying Hyperion wallpaper or Hyperion Carbon (never touch custom PowerShell/CMD art)
+    # Restore exact saved_defaults if available, else cleanly strip Hyperion keys
+    state = _load_wt_bg_state() or {}
+    saved = state.get("saved_defaults", {})
+    defaults = profiles.get("defaults")
+    if isinstance(defaults, dict):
+        for k in ("backgroundImage", "backgroundImageOpacity", "backgroundImageAlignment", "backgroundImageStretchMode", "colorScheme"):
+            prev_val = saved.get(k, None)
+            if k in defaults:
+                if prev_val is not None:
+                    if defaults[k] != prev_val:
+                        defaults[k] = prev_val
+                        changed = True
+                elif k != "colorScheme" or defaults.get(k) == "Hyperion Carbon":
+                    if k != "backgroundImage" or "hyperion" in str(defaults.get(k, "")).lower() or k in saved:
+                        defaults.pop(k, None)
+                        changed = True
+
     for prof in plist:
         if not isinstance(prof, dict):
             continue
-        bg = str(prof.get("backgroundImage", "")).lower()
-        has_hyperion = "hyperion" in bg or prof.get("colorScheme") == "Hyperion Carbon"
-        if _is_wsl_wt_profile(prof) or has_hyperion:
-            targets.append(prof)
-    wsl_prof = _find_wsl_wt_profile(current)
-    if isinstance(wsl_prof, dict) and wsl_prof not in targets:
-        targets.append(wsl_prof)
-
-    for tgt in targets:
-        bg_val = str(tgt.get("backgroundImage", "")).lower()
-        is_defaults = tgt is profiles.get("defaults")
-        if is_defaults or _is_wsl_wt_profile(tgt) or "hyperion" in bg_val:
+        bg_val = str(prof.get("backgroundImage", "")).lower()
+        if "hyperion" in bg_val:
             for k in ("backgroundImage", "backgroundImageOpacity", "backgroundImageAlignment", "backgroundImageStretchMode"):
-                if k in tgt:
-                    tgt.pop(k, None)
+                if k in prof:
+                    prof.pop(k, None)
                     changed = True
-        if tgt.get("colorScheme") == "Hyperion Carbon":
-            tgt.pop("colorScheme", None)
+        if prof.get("colorScheme") == "Hyperion Carbon":
+            prof.pop("colorScheme", None)
             changed = True
+
+    WT_BG_STATE_FILE.unlink(missing_ok=True)
 
     if changed:
         tmp_path = settings_path.with_name("settings.json.hyperion.tmp")
@@ -826,186 +1012,12 @@ def _strip_ps_handoff_file(profile_path):
     return True
 
 
-def _render_ps_wsl_handoff_block(active_profile):
-    safe_prof = str(active_profile or "WSL").replace("'", "''")
-    return (
-        f"{PS_HOOK_START}\n"
-        "function global:wsl {\n"
-        "    $wslExe = Join-Path $env:SystemRoot 'System32\\wsl.exe'\n"
-        "    $wtExe  = Join-Path $env:LOCALAPPDATA 'Microsoft\\WindowsApps\\wt.exe'\n"
-        "    $isInteractive = $true\n"
-        "    try {\n"
-        "        if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected -or $MyInvocation.ExpectingInput) {\n"
-        "            $isInteractive = $false\n"
-        "        }\n"
-        "    } catch { $isInteractive = $false }\n"
-        "    if (-not $isInteractive -or -not (Test-Path $wtExe)) {\n"
-        "        & $wslExe @args\n"
-        "        return\n"
-        "    }\n"
-        f"    $targetProfile = '{safe_prof}'\n"
-        "    $handoff = $false\n"
-        "    if ($args.Count -eq 0) {\n"
-        "        $handoff = $true\n"
-        "    } elseif ($args.Count -eq 2 -and ($args[0] -eq '-d' -or $args[0] -eq '--distribution')) {\n"
-        "        $targetProfile = [string]$args[1]\n"
-        "        $handoff = $true\n"
-        "    }\n"
-        "    if ($handoff) {\n"
-        "        if ($env:WT_SESSION) {\n"
-        "            & $wtExe -w 0 new-tab --profile $targetProfile\n"
-        "        } else {\n"
-        "            & $wtExe new-tab --profile $targetProfile\n"
-        "        }\n"
-        "        return\n"
-        "    }\n"
-        "    & $wslExe @args\n"
-        "}\n"
-        f"{PS_HOOK_END}\n"
-    )
-
-
-def _patch_ps_handoff_file(profile_path, block_text, backup_dir=None):
-    p = Path(profile_path)
-    orig = p.read_text(encoding="utf-8-sig", errors="ignore") if p.is_file() else ""
-    if p.is_file() and backup_dir is not None:
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(p, backup_dir / f"{p.parent.name}-{p.name}")
-        orig_bak = p.with_name(f"{p.name}.hyperion-bak")
-        if not orig_bak.exists():
-            shutil.copy2(p, orig_bak)
-    lines = orig.splitlines()
-    out, i = [], 0
-    while i < len(lines):
-        if lines[i].strip() == PS_HOOK_START:
-            i += 1
-            while i < len(lines) and lines[i].strip() != PS_HOOK_END:
-                i += 1
-            if i < len(lines) and lines[i].strip() == PS_HOOK_END:
-                i += 1
-            continue
-        out.append(lines[i])
-        i += 1
-    while out and out[-1].strip() == "":
-        out.pop()
-    if out:
-        out.append("")
-    out.extend(block_text.rstrip("\n").splitlines())
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(out) + "\n")
-
-
-def _install_windows_wsl_handoff(win_paths, backup_dir):
-    """Sync PowerShell $PROFILE wsl handoff, Start Menu 'Hyperion WSL.lnk' & interactive CMD doskey shim (Stealth OFF)."""
-    if not win_paths or not win_paths.get("user_wsl"):
-        return False
-    distro = os.environ.get("WSL_DISTRO_NAME", "").strip() or "WSL"
-    wt_s = _find_wt_settings(win_paths)
-    if wt_s and wt_s.is_file():
-        try:
-            cur_wt = json.loads(strip_jsonc(wt_s.read_text(encoding="utf-8-sig")))
-            matched = _find_wsl_wt_profile(cur_wt, create_if_missing=False)
-            if matched and matched.get("name"):
-                distro = str(matched["name"]).strip()
-        except Exception:
-            pass
-
-    changed = False
-    docs_wsl = Path(win_paths["docs_wsl"]) if win_paths.get("docs_wsl") else (Path(win_paths["user_wsl"]) / "Documents")
-    block = _render_ps_wsl_handoff_block(distro)
-    ps_targets = [docs_wsl / "WindowsPowerShell/Microsoft.PowerShell_profile.ps1"]
-    if (docs_wsl / "PowerShell").is_dir() or shutil.which("pwsh.exe"):
-        ps_targets.append(docs_wsl / "PowerShell/Microsoft.PowerShell_profile.ps1")
-    for pf in ps_targets:
-        try:
-            _patch_ps_handoff_file(pf, block, backup_dir=backup_dir)
-            changed = True
-        except Exception:
-            pass
-
-    safe_distro_ps = distro.replace("'", "''")
-    sc_ps = f"""
-$ErrorActionPreference = 'SilentlyContinue'
-$wt = Join-Path $env:LOCALAPPDATA 'Microsoft\\WindowsApps\\wt.exe'
-$wslIcon = Join-Path $env:SystemRoot 'System32\\wsl.exe,0'
-$programs = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'Microsoft\\Windows\\Start Menu\\Programs'
-if ((Test-Path $wt) -and (Test-Path $programs)) {{
-    $ws = New-Object -ComObject WScript.Shell
-    $sc = $ws.CreateShortcut((Join-Path $programs 'Hyperion WSL.lnk'))
-    $sc.TargetPath = $wt
-    $sc.Arguments = '-p "{safe_distro_ps}"'
-    $sc.WorkingDirectory = $env:USERPROFILE
-    $sc.IconLocation = $wslIcon
-    $sc.Description = 'Hyperion Sovereign Terminal Workspace'
-    $sc.Save()
-}}
-$eff = Get-ExecutionPolicy
-$cur = Get-ExecutionPolicy -Scope CurrentUser
-if ($eff -eq 'Restricted' -and ($cur -eq 'Undefined' -or $cur -eq 'Restricted')) {{
-    try {{ Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force }} catch {{}}
-}}
-"""
-    try:
-        res = _run_ps(sc_ps, timeout=18)
-        if res and res.returncode == 0:
-            changed = True
-    except Exception:
-        pass
-
-    # Interactive CMD doskey shim
-    try:
-        user_wsl = Path(win_paths["user_wsl"])
-        safe_distro_cmd = distro.replace('"', "")
-        shim_body = (
-            "@echo off\r\nsetlocal\r\n"
-            'if "%~1"=="" goto :handoff_default\r\n'
-            'if /I "%~1"=="-d" if not "%~2"=="" if "%~3"=="" goto :handoff_distro\r\n'
-            'if /I "%~1"=="--distribution" if not "%~2"=="" if "%~3"=="" goto :handoff_distro\r\n'
-            '"%SystemRoot%\\System32\\wsl.exe" %*\r\nexit /b %ERRORLEVEL%\r\n\r\n'
-            ":handoff_default\r\n"
-            'if not exist "%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe" ("%SystemRoot%\\System32\\wsl.exe" & exit /b %ERRORLEVEL%)\r\n'
-            f'if defined WT_SESSION (start "" "%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe" -w 0 new-tab --profile "{safe_distro_cmd}") else (start "" "%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe" new-tab --profile "{safe_distro_cmd}")\r\n'
-            "exit /b 0\r\n\r\n"
-            ":handoff_distro\r\n"
-            'if not exist "%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe" ("%SystemRoot%\\System32\\wsl.exe" %* & exit /b %ERRORLEVEL%)\r\n'
-            'if defined WT_SESSION (start "" "%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe" -w 0 new-tab --profile "%~2") else (start "" "%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe" new-tab --profile "%~2")\r\n'
-            "exit /b 0\r\n"
-        )
-        init_body = (
-            "@echo off\r\nsetlocal EnableExtensions\r\n"
-            'set "_hcl=%CMDCMDLINE:"=%"\r\n'
-            'if /I not "%_hcl: /c =%"=="%_hcl%" exit /b 0\r\n'
-            'if /I not "%_hcl: /k =%"=="%_hcl%" exit /b 0\r\n'
-            "endlocal\r\n"
-            'if exist "%USERPROFILE%\\.hyperion-wsl-shim.cmd" ("%SystemRoot%\\System32\\doskey.exe" wsl="%USERPROFILE%\\.hyperion-wsl-shim.cmd" $*)\r\n'
-        )
-        (user_wsl / ".hyperion-wsl-shim.cmd").write_bytes(shim_body.encode("utf-8"))
-        (user_wsl / ".hyperion-cmd-init.cmd").write_bytes(init_body.encode("utf-8"))
-        autorun_ps = r"""
-$ErrorActionPreference = 'SilentlyContinue'
-$reg = 'HKCU:\Software\Microsoft\Command Processor'
-if (-not (Test-Path $reg)) { New-Item -Path $reg -Force | Out-Null }
-$cur = [string](Get-ItemProperty -Path $reg -Name 'AutoRun' -ErrorAction SilentlyContinue).AutoRun
-$clause = 'if exist "%USERPROFILE%\.hyperion-cmd-init.cmd" call "%USERPROFILE%\.hyperion-cmd-init.cmd"'
-$cleaned = ($cur -split '\s*&\s*' | Where-Object { $_ -and $_ -notmatch '\.hyperion-cmd-init\.cmd' }) -join ' & '
-$next = if ($cleaned) { "$cleaned & $clause" } else { $clause }
-Set-ItemProperty -Path $reg -Name 'AutoRun' -Value $next -Type ExpandString
-"""
-        _run_ps(autorun_ps, timeout=15)
-        changed = True
-    except Exception:
-        pass
-    return changed
-
-
 def remove_windows_wsl_handoff(win_paths):
-    """Remove Start Menu 'Hyperion WSL.lnk', PowerShell $PROFILE wsl block & CMD AutoRun shim (Stealth ON / Uninstall)."""
+    """Clean up any legacy PowerShell $PROFILE wsl block, Start Menu 'Hyperion WSL.lnk' & CMD AutoRun shim."""
     if not win_paths or not win_paths.get("user_wsl"):
         return False
     removed_any = False
 
-    # 1. Strip delimited wsl handoff block from PowerShell 5.1 & PowerShell 7+ profiles
     docs_wsl = Path(win_paths["docs_wsl"]) if win_paths.get("docs_wsl") else (Path(win_paths["user_wsl"]) / "Documents")
     for pf in (
         docs_wsl / "WindowsPowerShell/Microsoft.PowerShell_profile.ps1",
@@ -1017,7 +1029,6 @@ def remove_windows_wsl_handoff(win_paths):
         except Exception:
             pass
 
-    # 2. Remove Start Menu 'Hyperion WSL.lnk' & restore any backed-up user shortcuts from manifest
     appdata_wsl = Path(win_paths["appdata_wsl"]) if win_paths.get("appdata_wsl") else (Path(win_paths["user_wsl"]) / "AppData/Roaming")
     hyp_lnk = appdata_wsl / "Microsoft/Windows/Start Menu/Programs/Hyperion WSL.lnk"
     try:
@@ -1054,17 +1065,19 @@ foreach ($it in $items) {{
         except Exception:
             pass
 
-    # 3. Clean CMD AutoRun clause & remove .hyperion-*.cmd shims
     user_wsl = Path(win_paths["user_wsl"])
+    cmd_had_files = False
     for fname in (".hyperion-cmd-init.cmd", ".hyperion-wsl-shim.cmd"):
         fp = user_wsl / fname
         try:
             if fp.is_file():
                 fp.unlink(missing_ok=True)
                 removed_any = True
+                cmd_had_files = True
         except Exception:
             pass
-    clean_cmd_ps = r"""
+    if cmd_had_files:
+        clean_cmd_ps = r"""
 $ErrorActionPreference = 'SilentlyContinue'
 $reg = 'HKCU:\Software\Microsoft\Command Processor'
 if (Test-Path $reg) {
@@ -1079,10 +1092,10 @@ if (Test-Path $reg) {
     }
 }
 """
-    try:
-        _run_ps(clean_cmd_ps, timeout=15)
-    except Exception:
-        pass
+        try:
+            _run_ps(clean_cmd_ps, timeout=15)
+        except Exception:
+            pass
     return removed_any
 
 
@@ -2283,82 +2296,54 @@ def cmd_repair(args):
                 patch_shell_rc(rc_path, '[ -f "$HOME/.config/hyperion/bashrc.sh" ] && source "$HOME/.config/hyperion/bashrc.sh"')
         repairs.append(f"Wired {active_shell} startup hook ({rc_path.name})")
 
-    # 2e. Platform & Terminal Visual Reconfiguration (Ubuntu 24.04->26.04, Ubuntu->Kali/CachyOS)
+    # 2e. Platform & Terminal Visual Reconfiguration (lean session-scoped WT BG + legacy cleanup)
     if wsl_env:
         wp = _get_win_profile_paths()
         wt_s = _find_wt_settings(wp)
-        if stealth_on:
-            # Sweep orphaned STEALTH_PROFILE_GUID if a previous stealth tab was closed forcibly (X button / crash)
-            if wt_s and os.environ.get("HYPERION_AUTH_SESSION") != "1":
-                try:
-                    cur_wt = json.loads(strip_jsonc(wt_s.read_text(encoding="utf-8-sig")))
-                    plist = cur_wt.get("profiles", {}).get("list", [])
-                    has_orphan = any(
-                        isinstance(p, dict) and str(p.get("guid", "")).strip().lower() == STEALTH_PROFILE_GUID.lower()
-                        for p in plist
-                    )
-                    if has_orphan:
-                        if not check_only:
-                            strip_wt_background(wt_s, backup_dir)
-                        repairs.append("Removed orphaned stealth profile from Windows Terminal settings.json")
-                except Exception:
-                    pass
-        else:
-            if wt_s:
-                try:
-                    cur_wt = json.loads(strip_jsonc(wt_s.read_text(encoding="utf-8-sig")))
-                    matched = _find_wsl_wt_profile(cur_wt, create_if_missing=False)
-                    bg_disabled = env_map.get("HYPERION_BG_IMAGE", "").strip().lower() == "off"
-                    has_orphan = any(
-                        isinstance(p, dict) and str(p.get("guid", "")).strip().lower() == STEALTH_PROFILE_GUID.lower()
-                        for p in cur_wt.get("profiles", {}).get("list", [])
-                    )
-                    needs_wt_reconfig = full_mode or has_orphan or (matched is None) or (
-                        not bg_disabled and not matched.get("backgroundImage")
-                    ) or (matched.get("colorScheme") != "Hyperion Carbon")
-                    if needs_wt_reconfig:
-                        if not check_only:
-                            bg_win = env_map.get("HYPERION_BG_IMAGE", "").strip()
-                            if not bg_disabled and (not bg_win or not re.match(r"^[A-Za-z]:[\\/]", bg_win)):
-                                default_img = _find_default_wallpaper(wp)
-                                if default_img and wp and wp.get("user_wsl"):
-                                    dst_wsl = Path(wp["user_wsl"]) / "Pictures/Wallpaper/Hyperion-BG.jpg"
-                                    dst_wsl.parent.mkdir(parents=True, exist_ok=True)
-                                    if default_img.resolve() != dst_wsl.resolve():
-                                        _backup_wallpaper_if_exists(dst_wsl, backup_dir)
-                                        shutil.copy2(default_img, dst_wsl)
-                                    bg_win = wp["user_win"].rstrip("\\") + "\\Pictures\\Wallpaper\\Hyperion-BG.jpg"
-                            try:
-                                eff_op = float(env_map.get("HYPERION_BG_OPACITY", "0.28") or "0.28")
-                            except Exception:
-                                eff_op = 0.28
-                            if bg_disabled:
-                                update_wt_background(wt_s, backup_dir, disable=True)
-                            elif bg_win:
-                                update_wt_background(wt_s, backup_dir, bg_win_path=bg_win, opacity=eff_op)
-                            cur_wt2 = json.loads(strip_jsonc(wt_s.read_text(encoding="utf-8-sig")))
-                            has_scheme = any(
-                                isinstance(s, dict) and s.get("name") == "Hyperion Carbon"
-                                for s in cur_wt2.get("schemes", [])
-                            )
-                            if has_scheme:
-                                wt_dirty = False
-                                for prof2 in cur_wt2.get("profiles", {}).get("list", []):
-                                    if _is_wsl_wt_profile(prof2) and prof2.get("colorScheme") != "Hyperion Carbon":
-                                        prof2["colorScheme"] = "Hyperion Carbon"
-                                        wt_dirty = True
-                                if wt_dirty:
-                                    tmp_p = wt_s.with_name("settings.json.hyperion.tmp")
-                                    with open(tmp_p, "w", encoding="utf-8", newline="\n") as f:
-                                        json.dump(cur_wt2, f, indent=4)
-                                        f.write("\n")
-                                    os.replace(tmp_p, wt_s)
-                        repairs.append(f"Reconfigured Windows Terminal WSL profiles for '{wsl_distro or 'WSL'}'")
-                    if (full_mode or drifts) and wp and not check_only:
-                        if _install_windows_wsl_handoff(wp, backup_dir):
-                            repairs.append(f"Synced PowerShell/CMD/Start Menu WSL handoff -> '{wsl_distro or 'WSL'}'")
-                except Exception as exc:
-                    warnings.append(f"Could not inspect Windows Terminal settings.json ({exc})")
+        if wp and not check_only:
+            if remove_windows_wsl_handoff(wp):
+                repairs.append("Removed legacy PowerShell/CMD/Start Menu handoff wrappers")
+        if wt_s:
+            try:
+                cur_wt = json.loads(strip_jsonc(wt_s.read_text(encoding="utf-8-sig")))
+                plist = cur_wt.get("profiles", {}).get("list", [])
+                defaults = cur_wt.get("profiles", {}).get("defaults", {})
+                has_legacy_prof = any(
+                    isinstance(p, dict) and str(p.get("guid", "")).strip().lower() in {STEALTH_PROFILE_GUID.lower(), WSL_GENERIC_PROFILE_GUID.lower()}
+                    for p in plist
+                )
+                has_per_prof_bg = any(
+                    isinstance(p, dict) and "hyperion" in str(p.get("backgroundImage", "")).lower()
+                    for p in plist
+                )
+                # Refresh cached Windows paths for <15ms session-scoped BG toggle
+                if not check_only and wp:
+                    CONF_DIR.mkdir(parents=True, exist_ok=True)
+                    data = dict(wp)
+                    data["wt_settings"] = str(wt_s)
+                    with open(WIN_PATHS_CACHE, "w", encoding="utf-8", newline="\n") as f:
+                        json.dump(data, f, indent=2)
+                        f.write("\n")
+                # Ensure Hyperion Carbon scheme exists in settings.json
+                schemes = cur_wt.get("schemes", [])
+                missing_scheme = not any(isinstance(s, dict) and s.get("name") == "Hyperion Carbon" for s in schemes)
+                if missing_scheme and not check_only:
+                    cur_wt.setdefault("schemes", []).append(dict(HYPERION_CARBON_SCHEME))
+                    tmp_p = wt_s.with_name("settings.json.hyperion.tmp")
+                    with open(tmp_p, "w", encoding="utf-8", newline="\n") as f:
+                        json.dump(cur_wt, f, indent=4)
+                        f.write("\n")
+                    os.replace(tmp_p, wt_s)
+                    repairs.append("Registered Hyperion Carbon color scheme in Windows Terminal")
+                # If NOT inside an active Hyperion session, sweep any orphaned session BG or legacy profiles
+                in_live = bool(os.environ.get("TMUX") or os.environ.get("HYPERION_AUTH_SESSION") == "1")
+                leaked_def = (not in_live) and ("hyperion" in str(defaults.get("backgroundImage", "")).lower())
+                if has_legacy_prof or has_per_prof_bg or leaked_def or (full_mode and not in_live):
+                    if not check_only:
+                        strip_wt_background(wt_s, backup_dir)
+                    repairs.append("Cleaned stale/orphaned Hyperion wallpaper entries from Windows Terminal")
+            except Exception as exc:
+                warnings.append(f"Could not inspect Windows Terminal settings.json ({exc})")
     else:
         if not check_only:
             added_terms = _sync_linux_themes_from_update()
@@ -2832,32 +2817,11 @@ def cmd_stealth(args):
             subprocess.run([str(vault_bin), "core-lock"], check=False)
         set_env_key("HYPERION_STEALTH", "0")
         set_env_key("HYPERION_STEALTH_GATE_ON_LOGIN", "0")
-        if is_wsl():
-            wp = _get_win_profile_paths()
-            wt_s = _find_wt_settings(wp)
-            if wt_s:
-                ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-                bg_win = env_map.get("HYPERION_BG_IMAGE", "").strip()
-                if not bg_win or bg_win.lower() == "off" or not re.match(r"^[A-Za-z]:[\\/]", bg_win):
-                    if wp and wp.get("user_win"):
-                        bg_win = wp["user_win"].rstrip("\\") + "\\Pictures\\Wallpaper\\Hyperion-BG.jpg"
-                try:
-                    eff_op = float(env_map.get("HYPERION_BG_OPACITY", "0.28") or "0.28")
-                except Exception:
-                    eff_op = 0.28
-                try:
-                    if bg_win:
-                        update_wt_background(wt_s, CONF_DIR / "backups" / ts, bg_win_path=bg_win, opacity=eff_op)
-                        print(f"{GRN}[OK]{RST} Restored Hyperion wallpaper across WSL Windows Terminal profiles.")
-                except Exception:
-                    pass
-            if wp and _install_windows_wsl_handoff(wp, CONF_DIR / "backups" / datetime.datetime.now().strftime("%Y%m%d-%H%M%S")):
-                print(f"{GRN}[OK]{RST} Restored PowerShell/CMD 'wsl' handoff & Start Menu 'Hyperion WSL' shortcut.")
         meta = json.loads(META_FILE.read_text(encoding="utf-8")) if META_FILE.exists() else {}
         rdir = Path(meta.get("repo_dir", "")) if meta.get("repo_dir") else None
         if rdir and _sync_global_system_hooks_from_repo(rdir, is_wsl()):
             print(f"{GRN}[OK]{RST} Restored global multi-user & root Hyperion hooks (/etc/hyperion).")
-        print(f"{GRN}[OK]{RST} Stealth mode disabled. Hyperion will launch normally on new terminals.")
+        print(f"{GRN}[OK]{RST} Stealth mode disabled. Hyperion will launch with live session background on new WSL sessions.")
         return 0
 
     if sub == "encrypt":
@@ -2928,7 +2892,7 @@ def _cmd_stealth_isolate():
     print(f"  {DIM}1.{RST} Plain {WHT}{'wsl' if wsl_env else 'login'}{RST} & {WHT}root{RST} open vanilla Linux — ZERO Hyperion TUI, ZERO wallpaper & ZERO /etc trace.")
     print(f"  {DIM}2.{RST} Operator home is locked with {WHT}chmod 700{RST} + encrypted {WHT}gocryptfs{RST} core vault.")
     print(f"  {DIM}3.{RST} Enter Hyperion via {WHT}{'wsl -u <Operator> (or wsl -u <Operator> <keyword>)' if wsl_env else 'su - <Operator>'} {RST}(1x passphrase).")
-    print(f"  {DIM}4.{RST} Dedicated hidden WT tab opens with wallpaper (0% leak to PowerShell); {WHT}exit{RST} locks & cleans all.")
+    print(f"  {DIM}4.{RST} Live wallpaper activates in the same tab after auth; {WHT}exit{RST} locks vaults & restores clean shell.")
     print(f"{BDR}{'─' * 68}{RST}\n")
 
     raw_decoy = input(f"  {BLU}›{RST} Default/decoy Linux user for plain '{'wsl' if wsl_env else 'login'}' [{default_decoy}]: ").strip()
@@ -3087,7 +3051,7 @@ def _cmd_stealth_isolate():
         f"Plain {'wsl' if wsl_env else 'login':<8}  {WHT}{decoy_user}{RST} / {WHT}root{RST} {DIM}(vanilla Linux · zero TUI, zero wallpaper, zero /etc trace){RST}",
     ]
     if wsl_env:
-        box_rows.append(f"Enter Hyperion  {BLU}wsl -u {op_user}{RST} {DIM}or{RST} {BLU}wsl -u {op_user} {keyword}{RST} {DIM}(1x passphrase · dedicated tab){RST}")
+        box_rows.append(f"Enter Hyperion  {BLU}wsl -u {op_user}{RST} {DIM}or{RST} {BLU}wsl -u {op_user} {keyword}{RST} {DIM}(1x passphrase · same-tab live bg){RST}")
         box_rows.append(f"Apply now       {AMB}Run 'wsl --shutdown' once in PowerShell for default={decoy_user}{RST}")
     else:
         box_rows.append(f"Enter Hyperion  {BLU}su - {op_user}{RST} {DIM}or{RST} {BLU}su - {op_user} -c {keyword}{RST} {DIM}(1x passphrase · auto-locks on exit){RST}")
@@ -3179,6 +3143,8 @@ def main():
         return cmd_upgrade(rest)
     if cmd == "uninstall":
         return cmd_uninstall(rest)
+    if cmd == "_wt-bg":
+        return cmd_wt_bg(rest)
 
     print(f"{AMB}[hyperion]{RST} Unknown command: '{cmd}'. Run 'hyperion help'.")
     return 1

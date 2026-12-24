@@ -86,8 +86,7 @@ The interactive TrueColor TUI installer provisions everything in a single pass:
 
 - Detects **WSL 3** (primary default, including `wslc`), **WSL 2**, **WSL 1**, or **native Linux** and installs required packages (`tmux`, `starship`, `python3`, `curl`) plus optional CLI tools (`lsd`, `bat`, `tree`, clipboard utilities) with live Braille spinners and silent logs.
 - Downloads and installs **JetBrainsMonoNL Nerd Font Mono** with live progress (Windows user fonts on WSL, or `~/.local/share/fonts` on native Linux).
-- On **WSL 3 / 2 / 1 (Stealth OFF)**, backs up and safely merges the **Hyperion Carbon** color scheme, font, and wallpaper (`assets/Hyperion-BG.jpg`) across all WSL profiles (including a static `"WSL"` profile for raw `wsl.exe` launches, keeping PowerShell/CMD/Git Bash spotless), creates a Start Menu **`Hyperion WSL`** shortcut (`wt.exe -p "<active_distro>"`), and optionally wires an interactive `wsl` tab-handoff wrapper in PowerShell `$PROFILE` and CMD `doskey` *(non-interactive `-u`/`-e`/`--exec`/`-l`/`--shutdown` and piped calls pass directly through to `System32\wsl.exe`; automatically removed on `hyperion stealth on` or `uninstall`)*. On **native Linux**, exports selective themes for Kitty, Alacritty, Ghostty, Konsole, WezTerm, and Foot under `~/.config/hyperion/themes/`.
-  > *Note on Windows Terminal delegated tabs:* Windows Terminal cannot dynamically swap `backgroundImage` inside an already-open PowerShell or CMD tab without spawning a new `wt.exe` tab — the PowerShell/CMD handoff wrapper solves this transparently for interactive `wsl` / `wsl -d <distro>`, while raw `wsl.exe` launches fall back to the styled static `"WSL"` profile.
+- On **WSL 3 / 2 / 1**, backs up Windows Terminal `settings.json`, registers the **Hyperion Carbon** scheme + **JetBrainsMonoNL Nerd Font Mono**, copies `assets/Hyperion-BG.jpg` (default opacity **`0.28` / `28%`**), and activates the wallpaper **live per session in the same tab** whenever Hyperion launches (`wsl` from PowerShell, CMD, Start Menu, or `wsl -u <Operator>` after passphrase) — automatically restoring clean vanilla defaults on `exit` so PowerShell and CMD stay spotless at rest. On **native Linux**, exports selective themes for Kitty, Alacritty, Ghostty, Konsole, WezTerm, and Foot under `~/.config/hyperion/themes/`.
 - Backs up existing `~/.bashrc` and `~/.config/starship.toml` under `~/.config/hyperion/backups/` and installs a delimited hook block.
 
 ### Installer Flags
@@ -98,7 +97,6 @@ The interactive TrueColor TUI installer provisions everything in a single pass:
 ./install.sh --user Kyle          # Pre-set operator name
 ./install.sh --target wsl3        # Override platform detection (auto|wsl3|wsl2|wsl1|linux)
 ./install.sh --shell fish         # Override active shell adapter (auto|bash|zsh|fish)
-./install.sh --no-handoff         # Skip Windows Start Menu & PowerShell/CMD wsl tab handoff
 ./install.sh --uninstall          # Cleanly remove Hyperion and restore shell backups
 ```
 
@@ -131,7 +129,7 @@ hyperion upgrade --force -y       # Force reinstall even if already on the lates
 | :--- | :--- |
 | `hyperion user [<name>\|--reset]` | Change operator name live across HUD, boot splash, and Starship prompt |
 | `hyperion host [<name>\|--device <n>\|--reset]` | Change `@HOST` server name or top-left `<DEVICE> · WORKSTATION` label live |
-| `hyperion bg [pick\|<image>\|opacity <v>\|off\|reset]` | Pick or apply terminal wallpaper & opacity live (auto-backs up Windows Terminal `settings.json`) |
+| `hyperion bg [pick\|<image>\|opacity <v>\|off\|reset]` | Pick or apply terminal wallpaper & opacity live (default opacity: **`0.28`** / `28%`; auto-backs up Windows Terminal `settings.json`) |
 | `hyperion stealth [status\|on\|off\|encrypt\|isolate]` | Hide Hyperion behind a vanilla decoy shell & encrypted `gocryptfs` auth gate (single-user or dual-user OS isolation) |
 | `hyperion login` / `hyperion lock` | Authenticate into a stealth Hyperion session, or immediately lock all vaults & engage stealth |
 | `hyperion doctor [--fix\|--check]` | Read-only environment X-Ray; pass `--fix` (or `hyperion repair`) to self-repair distro/shell/terminal drift |
@@ -189,7 +187,7 @@ Hyperion provides two layers of cryptographic protection that work identically a
 2. **Hidden Operator & Decoy Shell (`hyperion stealth`):**
    - **Single-User Stealth (`hyperion stealth on` / `hyperion stealth encrypt`):** New terminals open as a 100% vanilla Linux shell with zero Hyperion TUI or trace; run `hyperion login` to authenticate via passphrase into your encrypted session.
    - **Enterprise Dual-User OS Isolation (`hyperion stealth isolate`):** Provisions a dedicated `chmod 700` hidden operator Linux account (case-sensitive, e.g. `Kaze`) with an encrypted core vault, removes all global `/etc/hyperion` & `/root/.bashrc` hooks (so `root` and decoy users stay 100% vanilla with zero traces), configures `/etc/wsl.conf` (`[user] default=<decoy>`), cleans Hyperion wallpaper/theme out of Windows Terminal defaults and all WSL profiles, and enables cryptographic login-gate + optional private `chmod 700` trigger keyword (`/usr/local/bin/<keyword>`):
-     - **WSL (PowerShell):** Plain `wsl` opens the vanilla decoy user (e.g. `student`) and `wsl -u root` opens vanilla `root`; enter Hyperion via `wsl -u <Operator>` or `wsl -u <Operator> <keyword>` (e.g. `wsl -u Kaze` / `wsl -u Kaze corax`) → prompts 1x passphrase → opens a dedicated hidden-profile Windows Terminal tab with full wallpaper (0% leak to open PowerShell/CMD tabs) → exits & re-locks everything cleanly.
+     - **WSL (PowerShell):** Plain `wsl` opens the vanilla decoy user (e.g. `student`) and `wsl -u root` opens vanilla `root`; enter Hyperion via `wsl -u <Operator>` or `wsl -u <Operator> <keyword>` (e.g. `wsl -u Kaze` / `wsl -u Kaze corax`) → prompts 1x passphrase → activates live wallpaper right in the same tab, clears & launches Hyperion → exits & restores clean PowerShell automatically.
      - **Any Linux Distro:** Standard login opens the decoy user; enter Hyperion via `su - <Operator>` or `su - <Operator> -c <keyword>` (1x passphrase, auto-locks on exit).
 
 ---
@@ -225,6 +223,10 @@ HYPERION_BOOT_ENABLED=1
 HYPERION_BOOT_FPS=60
 HYPERION_HUD_ENABLED=1
 HYPERION_NET_PROBE=1                # Set 0 for strict air-gapped / off-grid mode
+
+# Terminal wallpaper (default opacity: 0.28 / 28%; adjust via `hyperion bg opacity 0.28`)
+HYPERION_BG_OPACITY=0.28
+# HYPERION_BG_IMAGE=""              # Auto-uses Hyperion-BG.jpg (set "off" for solid dark)
 
 # OLLAMA_HOST="http://127.0.0.1:11434"
 
