@@ -148,11 +148,19 @@ def main():
         return 1
 
     cleaned = {"done": False}
+    child_holder = {"proc": None}
 
     def cleanup():
         if cleaned["done"]:
             return
         cleaned["done"] = True
+        proc = child_holder.get("proc")
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                pass
         if vault_bin.is_file():
             subprocess.run([str(vault_bin), "lock-all", "--lazy", "--quiet"], check=False)
             if has_core_vault:
@@ -176,9 +184,11 @@ def main():
     if core_mount:
         env["HYPERION_CORE_MOUNT"] = core_mount
 
-    # Launch Hyperion right in THIS SAME TAB (hyperion-launch.sh activates live WT bg & restores it on exit)
+    # Launch Hyperion right in THIS SAME TAB (hyperion-launch.sh activates per-profile live WT bg & restores on exit)
     try:
-        rc = subprocess.run([str(launch_bin)], env=env).returncode
+        proc = subprocess.Popen([str(launch_bin)], env=env)
+        child_holder["proc"] = proc
+        rc = proc.wait()
     finally:
         cleanup()
 

@@ -68,7 +68,7 @@ def get_wsl_label():
             with open(meta_path, encoding="utf-8") as f:
                 lbl = json.load(f).get("wsl_label", "")
             if lbl.startswith("WSL"):
-                return lbl
+                return lbl.split("(")[0].strip()
         except Exception:
             pass
     if shutil.which("wslc.exe") or shutil.which("container.exe") or os.path.exists("/mnt/c/Windows/System32/wslc.exe"):

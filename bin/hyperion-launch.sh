@@ -106,6 +106,8 @@ NEW_SESS_ENV=(-e "HYPERION_SESSION_ID=$SESSION" -e "PATH=$HOME/.local/bin:/usr/l
 [ -n "${HYPERION_AUTH_SESSION:-}" ] && NEW_SESS_ENV+=(-e "HYPERION_AUTH_SESSION=$HYPERION_AUTH_SESSION")
 [ -n "${HYPERION_STEALTH_BYPASS:-}" ] && NEW_SESS_ENV+=(-e "HYPERION_STEALTH_BYPASS=$HYPERION_STEALTH_BYPASS")
 [ -n "${HYPERION_CORE_MOUNT:-}" ] && NEW_SESS_ENV+=(-e "HYPERION_CORE_MOUNT=$HYPERION_CORE_MOUNT")
+[ -n "${WT_PROFILE_ID:-}" ] && NEW_SESS_ENV+=(-e "WT_PROFILE_ID=$WT_PROFILE_ID")
+[ -n "${WT_SESSION:-}" ] && NEW_SESS_ENV+=(-e "WT_SESSION=$WT_SESSION")
 MAIN_PANE=$("${TMUX_BIN[@]}" new-session -d -P -F "#{pane_id}" -s "$SESSION" -x "$COLS" -y "$LINES" "${NEW_SESS_ENV[@]}" "$SHELL_CMD")
 
 "${TMUX_BIN[@]}" set-option -g default-terminal "tmux-256color"
@@ -122,6 +124,12 @@ if [ -n "${HYPERION_STEALTH_BYPASS:-}" ]; then
 fi
 if [ -n "${HYPERION_CORE_MOUNT:-}" ]; then
     "${TMUX_BIN[@]}" set-environment -t "$SESSION" HYPERION_CORE_MOUNT "$HYPERION_CORE_MOUNT"
+fi
+if [ -n "${WT_PROFILE_ID:-}" ]; then
+    "${TMUX_BIN[@]}" set-environment -t "$SESSION" WT_PROFILE_ID "$WT_PROFILE_ID"
+fi
+if [ -n "${WT_SESSION:-}" ]; then
+    "${TMUX_BIN[@]}" set-environment -t "$SESSION" WT_SESSION "$WT_SESSION"
 fi
 "${TMUX_BIN[@]}" set-option -t "$SESSION" status off
 "${TMUX_BIN[@]}" set-option -t "$SESSION" history-limit 50000

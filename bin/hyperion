@@ -2,6 +2,7 @@
 """Hyperion unified CLI (launch, reload, doctor, config, hud, update, uninstall)."""
 
 import base64
+import contextlib
 import datetime
 import getpass
 import json
@@ -20,6 +21,11 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 DEFAULT_VERSION = "1.1.0"
 DEFAULT_REPO = "Adam-Kaze/hyperion"
@@ -705,6 +711,100 @@ def _get_cached_win_wt():
     return wp, wt_s
 
 
+_WT_TRACKED_KEYS = (
+    "backgroundImage",
+    "backgroundImageOpacity",
+    "backgroundImageAlignment",
+    "backgroundImageStretchMode",
+    "colorScheme",
+)
+
+
+def _normalize_wt_guid(raw):
+    s = str(raw or "").strip().strip("{}").lower()
+    if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", s):
+        if s == "00000000-0000-0000-0000-000000000000":
+            return ""
+        return "{" + s + "}"
+    return ""
+
+
+def _find_profile_by_guid(plist, guid_norm):
+    if not guid_norm:
+        return None
+    for prof in plist:
+        if isinstance(prof, dict) and _normalize_wt_guid(prof.get("guid", "")) == guid_norm:
+            return prof
+    return None
+
+
+def _snapshot_wt_keys(obj):
+    saved = {}
+    for k in _WT_TRACKED_KEYS:
+        val = obj.get(k, None)
+        if k == "backgroundImage" and "hyperion" in str(val or "").lower():
+            val = None
+        if k == "colorScheme" and val == "Hyperion Carbon":
+            val = None
+        saved[k] = val
+    return saved
+
+
+def _restore_wt_keys(obj, saved):
+    for k in _WT_TRACKED_KEYS:
+        prev_val = (saved or {}).get(k, None)
+        if prev_val is None:
+            obj.pop(k, None)
+        else:
+            obj[k] = prev_val
+
+
+def _apply_wt_keys(obj, bg_win, opacity, bg_disabled):
+    obj["colorScheme"] = "Hyperion Carbon"
+    if bg_disabled or not bg_win:
+        obj.pop("backgroundImage", None)
+    else:
+        obj["backgroundImage"] = bg_win
+        obj["backgroundImageOpacity"] = opacity
+        obj["backgroundImageAlignment"] = "center"
+        obj["backgroundImageStretchMode"] = "uniformToFill"
+
+
+def _write_wt_settings_atomic(settings_path, current):
+    tmp_path = settings_path.with_name("settings.json.hyperion.tmp")
+    with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(current, f, indent=4)
+        f.write("\n")
+    os.replace(tmp_path, settings_path)
+
+
+@contextlib.contextmanager
+def _wt_bg_lock():
+    WT_BG_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(WT_BG_STATE_FILE.parent, 0o700)
+    except Exception:
+        pass
+    lock_path = WT_BG_STATE_FILE.with_name("wt-bg.lock")
+    fh = None
+    try:
+        fh = open(lock_path, "a+", encoding="utf-8")
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        if fh is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+
 def _prune_live_wt_sessions(sessions):
     live = {}
     for sid, pid in (sessions or {}).items():
@@ -719,11 +819,28 @@ def _prune_live_wt_sessions(sessions):
 
 def _load_wt_bg_state():
     if not WT_BG_STATE_FILE.is_file():
-        return None
+        return {"targets": {}}
     try:
-        return json.loads(WT_BG_STATE_FILE.read_text(encoding="utf-8"))
+        data = json.loads(WT_BG_STATE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {"targets": {}}
     except Exception:
-        return None
+        return {"targets": {}}
+    # Transparent migration from legacy v1 state ({sessions, saved_defaults}) to v2 per-target state
+    if "targets" not in data:
+        legacy_sessions = data.get("sessions")
+        legacy_saved = data.get("saved_defaults")
+        targets = {}
+        if legacy_sessions or legacy_saved is not None:
+            targets["defaults"] = {
+                "sessions": legacy_sessions if isinstance(legacy_sessions, dict) else {},
+                "saved": legacy_saved if isinstance(legacy_saved, dict) else {k: None for k in _WT_TRACKED_KEYS},
+                "shielded": {},
+            }
+        data = {"wt_settings": data.get("wt_settings", ""), "targets": targets}
+    if not isinstance(data.get("targets"), dict):
+        data["targets"] = {}
+    return data
 
 
 def _save_wt_bg_state(state):
@@ -743,13 +860,121 @@ def _save_wt_bg_state(state):
     os.replace(tmp, WT_BG_STATE_FILE)
 
 
+def _resolve_wt_bg_target(current, wt_profile_id_raw):
+    """Resolve the exact WT profile object for the active tab using WT_PROFILE_ID.
+
+    Targeting ONLY the active profile GUID guarantees other profiles (e.g. open PowerShell
+    tabs or newly launched CMD windows) are NEVER impacted when opening a WSL distro tab.
+    Falls back to `profiles.defaults` ONLY when WT_PROFILE_ID is absent (e.g. delegated defTerm
+    `Win+R -> wsl`), in which case non-WSL profiles are shielded with temporary `backgroundImage: null`.
+    """
+    profiles = current.setdefault("profiles", {})
+    plist = profiles.setdefault("list", [])
+    guid_norm = _normalize_wt_guid(wt_profile_id_raw)
+    if guid_norm:
+        prof = _find_profile_by_guid(plist, guid_norm)
+        if prof is None:
+            distro_raw = os.environ.get("WSL_DISTRO_NAME", "").strip()
+            if distro_raw and guid_norm == wt_wsl_profile_guid(distro_raw).lower():
+                prof = {
+                    "guid": guid_norm,
+                    "hidden": False,
+                    "name": distro_raw,
+                    "source": "Windows.Terminal.Wsl",
+                }
+                plist.append(prof)
+        if prof is not None:
+            return f"profile:{guid_norm}", prof, guid_norm
+    return "defaults", profiles.setdefault("defaults", {}), ""
+
+
+def _restore_target_entry(current, target_key, entry, remaining_targets):
+    profiles = current.setdefault("profiles", {})
+    plist = profiles.setdefault("list", [])
+    if target_key == "defaults":
+        defaults = profiles.setdefault("defaults", {})
+        _restore_wt_keys(defaults, entry.get("saved", {}))
+        for g_norm, sh in (entry.get("shielded") or {}).items():
+            if f"profile:{g_norm}" in remaining_targets:
+                continue
+            prof = _find_profile_by_guid(plist, g_norm)
+            if prof is None:
+                continue
+            if sh.get("had_key"):
+                prof["backgroundImage"] = sh.get("value")
+            else:
+                prof.pop("backgroundImage", None)
+    elif target_key.startswith("profile:"):
+        g_norm = target_key.split(":", 1)[1]
+        prof = _find_profile_by_guid(plist, g_norm)
+        if prof is not None:
+            _restore_wt_keys(prof, entry.get("saved", {}))
+            # If a delegated `defaults` session is still active, re-shield non-WSL profile cleanly
+            if "defaults" in remaining_targets and _is_non_wsl_profile(prof):
+                cur_bg = prof.get("backgroundImage")
+                if not cur_bg or "hyperion" in str(cur_bg).lower():
+                    shielded = remaining_targets["defaults"].setdefault("shielded", {})
+                    if g_norm not in shielded:
+                        had_key = ("backgroundImage" in prof) and ("hyperion" not in str(cur_bg or "").lower())
+                        shielded[g_norm] = {"had_key": had_key, "value": (cur_bg if had_key else None)}
+                    prof["backgroundImage"] = None
+
+
+def _prune_and_restore_dead_targets(current, state):
+    targets = state.setdefault("targets", {})
+    expired = []
+    for tkey, entry in list(targets.items()):
+        live = _prune_live_wt_sessions(entry.get("sessions", {}))
+        entry["sessions"] = live
+        if not live:
+            expired.append((tkey, targets.pop(tkey)))
+    for tkey, entry in expired:
+        _restore_target_entry(current, tkey, entry, targets)
+    return bool(expired)
+
+
+def _resolve_live_bg_settings(win_paths):
+    env_map = parse_env_file(ENV_FILE)
+    core_mnt = os.environ.get("HYPERION_CORE_MOUNT", "").strip()
+    if core_mnt and (Path(core_mnt) / "hyperion.env").is_file():
+        env_map.update(parse_env_file(Path(core_mnt) / "hyperion.env"))
+
+    bg_raw = env_map.get("HYPERION_BG_IMAGE", "").strip()
+    bg_disabled = bg_raw.lower() == "off"
+    bg_win = ""
+    if not bg_disabled:
+        if bg_raw and re.match(r"^[A-Za-z]:[\\/]", bg_raw):
+            bg_win = bg_raw
+        else:
+            wall_wsl = Path(win_paths["user_wsl"]) / "Pictures/Wallpaper/Hyperion-BG.jpg"
+            if not wall_wsl.is_file():
+                local_bg = CONF_DIR / "Hyperion-BG.jpg"
+                if not local_bg.is_file():
+                    local_bg = Path("/etc/hyperion/Hyperion-BG.jpg")
+                if local_bg.is_file():
+                    try:
+                        wall_wsl.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(local_bg, wall_wsl)
+                    except Exception:
+                        pass
+            if wall_wsl.is_file():
+                bg_win = win_paths["user_win"].rstrip("\\") + "\\Pictures\\Wallpaper\\Hyperion-BG.jpg"
+
+    try:
+        opacity = float(env_map.get("HYPERION_BG_OPACITY", str(DEFAULT_BG_OPACITY)) or DEFAULT_BG_OPACITY)
+    except Exception:
+        opacity = DEFAULT_BG_OPACITY
+    return bg_win, opacity, bg_disabled
+
+
 def cmd_wt_bg(args):
-    """Internal fast (<15ms) session-scoped Windows Terminal live background toggle with multi-tab refcounting."""
+    """Internal fast (<15ms) per-profile (WT_PROFILE_ID) Windows Terminal live BG toggle with refcounting."""
     if not args or args[0] not in ("on", "off"):
         return 1
     action = args[0]
     session_id = args[1] if len(args) >= 2 else f"hyperion-{os.getppid()}"
     pid = int(args[2]) if (len(args) >= 3 and args[2].isdigit()) else os.getppid()
+    wt_profile_override = args[3] if len(args) >= 4 else os.environ.get("WT_PROFILE_ID", "")
 
     if not is_wsl():
         return 0
@@ -758,230 +983,201 @@ def cmd_wt_bg(args):
     if not win_paths or not wt_settings or not wt_settings.is_file():
         return 0
 
-    tracked_keys = (
-        "backgroundImage",
-        "backgroundImageOpacity",
-        "backgroundImageAlignment",
-        "backgroundImageStretchMode",
-        "colorScheme",
-    )
-
-    state = _load_wt_bg_state() or {}
-    sessions = _prune_live_wt_sessions(state.get("sessions", {}))
-
-    if action == "on":
-        env_map = parse_env_file(ENV_FILE)
-        core_mnt = os.environ.get("HYPERION_CORE_MOUNT", "").strip()
-        if core_mnt and (Path(core_mnt) / "hyperion.env").is_file():
-            env_map.update(parse_env_file(Path(core_mnt) / "hyperion.env"))
-
-        bg_raw = env_map.get("HYPERION_BG_IMAGE", "").strip()
-        bg_disabled = bg_raw.lower() == "off"
-        bg_win = ""
-        if not bg_disabled:
-            if bg_raw and re.match(r"^[A-Za-z]:[\\/]", bg_raw):
-                bg_win = bg_raw
-            else:
-                wall_wsl = Path(win_paths["user_wsl"]) / "Pictures/Wallpaper/Hyperion-BG.jpg"
-                if not wall_wsl.is_file():
-                    local_bg = CONF_DIR / "Hyperion-BG.jpg"
-                    if not local_bg.is_file():
-                        local_bg = Path("/etc/hyperion/Hyperion-BG.jpg")
-                    if local_bg.is_file():
-                        try:
-                            wall_wsl.parent.mkdir(parents=True, exist_ok=True)
-                            shutil.copy2(local_bg, wall_wsl)
-                        except Exception:
-                            pass
-                if wall_wsl.is_file():
-                    bg_win = win_paths["user_win"].rstrip("\\") + "\\Pictures\\Wallpaper\\Hyperion-BG.jpg"
-
-        try:
-            opacity = float(env_map.get("HYPERION_BG_OPACITY", str(DEFAULT_BG_OPACITY)) or DEFAULT_BG_OPACITY)
-        except Exception:
-            opacity = DEFAULT_BG_OPACITY
-
+    with _wt_bg_lock():
+        state = _load_wt_bg_state()
         try:
             current = json.loads(strip_jsonc(wt_settings.read_text(encoding="utf-8-sig")))
         except Exception:
             return 0
 
-        profiles = current.setdefault("profiles", {})
-        defaults = profiles.setdefault("defaults", {})
+        dirty = _prune_and_restore_dead_targets(current, state)
+        targets = state.setdefault("targets", {})
 
-        # Capture exact pre-Hyperion defaults ONLY when transitioning 0 -> 1 active session
-        if not sessions or "saved_defaults" not in state:
-            ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        if action == "on":
+            bg_win, opacity, bg_disabled = _resolve_live_bg_settings(win_paths)
+            target_key, target_obj, target_guid = _resolve_wt_bg_target(current, wt_profile_override)
+
+            if not targets or not wt_settings.with_name("settings.json.hyperion-orig").exists():
+                ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+                try:
+                    _backup_wt_settings(wt_settings, CONF_DIR / "backups" / ts)
+                except Exception:
+                    pass
+
+            if target_key not in targets:
+                saved = _snapshot_wt_keys(target_obj)
+                # If a delegated `defaults` session had shielded this profile with temporary null, keep true baseline
+                if target_guid and "defaults" in targets:
+                    sh_map = targets["defaults"].get("shielded") or {}
+                    if target_guid in sh_map:
+                        sh = sh_map[target_guid]
+                        saved["backgroundImage"] = sh.get("value") if sh.get("had_key") else None
+                entry = {"sessions": {}, "saved": saved}
+                if target_key == "defaults":
+                    shielded = {}
+                    for prof in current.get("profiles", {}).get("list", []):
+                        if not isinstance(prof, dict) or not _is_non_wsl_profile(prof):
+                            continue
+                        g_norm = _normalize_wt_guid(prof.get("guid", ""))
+                        if not g_norm or f"profile:{g_norm}" in targets:
+                            continue
+                        cur_bg = prof.get("backgroundImage")
+                        if not cur_bg or "hyperion" in str(cur_bg).lower():
+                            had_key = ("backgroundImage" in prof) and ("hyperion" not in str(cur_bg or "").lower())
+                            shielded[g_norm] = {"had_key": had_key, "value": (cur_bg if had_key else None)}
+                            prof["backgroundImage"] = None
+                    entry["shielded"] = shielded
+                targets[target_key] = entry
+
+            schemes = current.setdefault("schemes", [])
+            if not any(isinstance(s, dict) and s.get("name") == "Hyperion Carbon" for s in schemes):
+                schemes.append(dict(HYPERION_CARBON_SCHEME))
+
+            _apply_wt_keys(target_obj, bg_win, opacity, bg_disabled)
+            _write_wt_settings_atomic(wt_settings, current)
+
+            targets[target_key]["sessions"][session_id] = pid
+            state["wt_settings"] = str(wt_settings)
+            _save_wt_bg_state(state)
+            return 0
+
+        # action == "off"
+        for tkey in list(targets.keys()):
+            if session_id in targets[tkey].get("sessions", {}):
+                targets[tkey]["sessions"].pop(session_id, None)
+                if not targets[tkey]["sessions"]:
+                    entry = targets.pop(tkey)
+                    _restore_target_entry(current, tkey, entry, targets)
+                    dirty = True
+
+        if dirty:
             try:
-                _backup_wt_settings(wt_settings, CONF_DIR / "backups" / ts)
+                _write_wt_settings_atomic(wt_settings, current)
             except Exception:
                 pass
-            saved = {}
-            for k in tracked_keys:
-                val = defaults.get(k, None)
-                # Never snapshot a leaked Hyperion value as the "vanilla" baseline
-                if k == "backgroundImage" and "hyperion" in str(val or "").lower():
-                    val = None
-                if k == "colorScheme" and val == "Hyperion Carbon":
-                    val = None
-                saved[k] = val
-            state["saved_defaults"] = saved
 
-        schemes = current.setdefault("schemes", [])
-        if not any(isinstance(s, dict) and s.get("name") == "Hyperion Carbon" for s in schemes):
-            schemes.append(dict(HYPERION_CARBON_SCHEME))
-
-        defaults["colorScheme"] = "Hyperion Carbon"
-        if bg_disabled or not bg_win:
-            defaults.pop("backgroundImage", None)
+        if targets:
+            state["wt_settings"] = str(wt_settings)
+            _save_wt_bg_state(state)
         else:
-            defaults["backgroundImage"] = bg_win
-            defaults["backgroundImageOpacity"] = opacity
-            defaults["backgroundImageAlignment"] = "center"
-            defaults["backgroundImageStretchMode"] = "uniformToFill"
-
-        tmp_path = wt_settings.with_name("settings.json.hyperion.tmp")
-        with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(current, f, indent=4)
-            f.write("\n")
-        os.replace(tmp_path, wt_settings)
-
-        sessions[session_id] = pid
-        state["sessions"] = sessions
-        state["wt_settings"] = str(wt_settings)
-        _save_wt_bg_state(state)
+            WT_BG_STATE_FILE.unlink(missing_ok=True)
         return 0
-
-    # action == "off"
-    sessions.pop(session_id, None)
-    if sessions:
-        state["sessions"] = sessions
-        _save_wt_bg_state(state)
-        return 0
-
-    # Last Hyperion session exited -> immediately restore exact pre-session defaults so PowerShell/CMD return clean
-    saved = state.get("saved_defaults", {k: None for k in tracked_keys})
-    try:
-        current = json.loads(strip_jsonc(wt_settings.read_text(encoding="utf-8-sig")))
-        defaults = current.setdefault("profiles", {}).setdefault("defaults", {})
-        for k in tracked_keys:
-            prev_val = saved.get(k, None)
-            if prev_val is None:
-                defaults.pop(k, None)
-            else:
-                defaults[k] = prev_val
-        tmp_path = wt_settings.with_name("settings.json.hyperion.tmp")
-        with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(current, f, indent=4)
-            f.write("\n")
-        os.replace(tmp_path, wt_settings)
-    except Exception:
-        pass
-    WT_BG_STATE_FILE.unlink(missing_ok=True)
-    return 0
 
 
 def update_wt_background(settings_path, backup_dir, bg_win_path=None, opacity=None, disable=False):
-    """Apply background/opacity live if inside an active Hyperion session; keep PowerShell/CMD spotless at rest."""
-    raw_text = settings_path.read_text(encoding="utf-8-sig")
-    current = json.loads(strip_jsonc(raw_text))
+    """Apply background/opacity live ONLY to active Hyperion WT profile(s); keep PowerShell/CMD spotless."""
+    with _wt_bg_lock():
+        raw_text = settings_path.read_text(encoding="utf-8-sig")
+        current = json.loads(strip_jsonc(raw_text))
 
-    state = _load_wt_bg_state()
-    live_sessions = _prune_live_wt_sessions((state or {}).get("sessions", {}))
-    in_live_session = bool(
-        os.environ.get("TMUX")
-        or os.environ.get("HYPERION_AUTH_SESSION") == "1"
-        or live_sessions
-    )
+        state = _load_wt_bg_state()
+        _prune_and_restore_dead_targets(current, state)
+        targets = state.get("targets", {})
 
-    if not in_live_session:
-        # At rest: do NOT leak wallpaper onto PowerShell/CMD; hyperion.env already stores the updated preference
-        eff_op = opacity if opacity is not None else DEFAULT_BG_OPACITY
-        return (None if disable else bg_win_path), eff_op
+        in_live_session = bool(
+            targets
+            or os.environ.get("TMUX")
+            or os.environ.get("HYPERION_AUTH_SESSION") == "1"
+        )
+        if not in_live_session:
+            eff_op = opacity if opacity is not None else DEFAULT_BG_OPACITY
+            return (None if disable else bg_win_path), eff_op
 
-    _backup_wt_settings(settings_path, backup_dir)
+        _backup_wt_settings(settings_path, backup_dir)
 
-    profiles = current.setdefault("profiles", {})
-    defaults = profiles.setdefault("defaults", {})
+        profiles = current.setdefault("profiles", {})
+        plist = profiles.setdefault("list", [])
+        target_objs = []
+        if targets:
+            for tkey in targets:
+                if tkey == "defaults":
+                    target_objs.append(profiles.setdefault("defaults", {}))
+                elif tkey.startswith("profile:"):
+                    prof = _find_profile_by_guid(plist, tkey.split(":", 1)[1])
+                    if prof is not None:
+                        target_objs.append(prof)
+        if not target_objs:
+            _, obj, _ = _resolve_wt_bg_target(current, os.environ.get("WT_PROFILE_ID", ""))
+            target_objs.append(obj)
 
-    if disable:
-        defaults.pop("backgroundImage", None)
-    elif bg_win_path is not None:
-        defaults["backgroundImage"] = bg_win_path
-        defaults.setdefault("backgroundImageAlignment", "center")
-        defaults.setdefault("backgroundImageStretchMode", "uniformToFill")
-        defaults.setdefault("backgroundImageOpacity", DEFAULT_BG_OPACITY)
-    if opacity is not None:
-        defaults["backgroundImageOpacity"] = opacity
+        for obj in target_objs:
+            if disable:
+                obj.pop("backgroundImage", None)
+            elif bg_win_path is not None:
+                obj["backgroundImage"] = bg_win_path
+                obj.setdefault("backgroundImageAlignment", "center")
+                obj.setdefault("backgroundImageStretchMode", "uniformToFill")
+                obj.setdefault("backgroundImageOpacity", DEFAULT_BG_OPACITY)
+            if opacity is not None:
+                obj["backgroundImageOpacity"] = opacity
 
-    tmp_path = settings_path.with_name("settings.json.hyperion.tmp")
-    with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(current, f, indent=4)
-        f.write("\n")
-    os.replace(tmp_path, settings_path)
-    return defaults.get("backgroundImage"), defaults.get("backgroundImageOpacity")
+        _write_wt_settings_atomic(settings_path, current)
+        first = target_objs[0]
+        return first.get("backgroundImage"), first.get("backgroundImageOpacity")
 
 
 def strip_wt_background(settings_path, backup_dir):
     """Clean Hyperion wallpaper, theme & any legacy temporary profiles from WT settings.json."""
-    raw_text = settings_path.read_text(encoding="utf-8-sig")
-    current = json.loads(strip_jsonc(raw_text))
+    with _wt_bg_lock():
+        raw_text = settings_path.read_text(encoding="utf-8-sig")
+        current = json.loads(strip_jsonc(raw_text))
 
-    _backup_wt_settings(settings_path, backup_dir)
+        _backup_wt_settings(settings_path, backup_dir)
 
-    profiles = current.get("profiles", {})
-    plist = profiles.get("list", []) if isinstance(profiles, dict) else []
-    changed = False
+        profiles = current.get("profiles", {})
+        plist = profiles.get("list", []) if isinstance(profiles, dict) else []
+        changed = False
 
-    # Remove any legacy temporary/static profiles
-    before_len = len(plist)
-    drop_guids = {STEALTH_PROFILE_GUID.lower(), WSL_GENERIC_PROFILE_GUID.lower()}
-    plist[:] = [
-        p for p in plist
-        if not (isinstance(p, dict) and str(p.get("guid", "")).strip().lower() in drop_guids)
-    ]
-    if len(plist) != before_len:
-        changed = True
-
-    # Restore exact saved_defaults if available, else cleanly strip Hyperion keys
-    state = _load_wt_bg_state() or {}
-    saved = state.get("saved_defaults", {})
-    defaults = profiles.get("defaults")
-    if isinstance(defaults, dict):
-        for k in ("backgroundImage", "backgroundImageOpacity", "backgroundImageAlignment", "backgroundImageStretchMode", "colorScheme"):
-            prev_val = saved.get(k, None)
-            if k in defaults:
-                if prev_val is not None:
-                    if defaults[k] != prev_val:
-                        defaults[k] = prev_val
-                        changed = True
-                elif k != "colorScheme" or defaults.get(k) == "Hyperion Carbon":
-                    if k != "backgroundImage" or "hyperion" in str(defaults.get(k, "")).lower() or k in saved:
-                        defaults.pop(k, None)
-                        changed = True
-
-    for prof in plist:
-        if not isinstance(prof, dict):
-            continue
-        bg_val = str(prof.get("backgroundImage", "")).lower()
-        if "hyperion" in bg_val:
-            for k in ("backgroundImage", "backgroundImageOpacity", "backgroundImageAlignment", "backgroundImageStretchMode"):
-                if k in prof:
-                    prof.pop(k, None)
-                    changed = True
-        if prof.get("colorScheme") == "Hyperion Carbon":
-            prof.pop("colorScheme", None)
+        # Remove any legacy temporary/static profiles
+        before_len = len(plist)
+        drop_guids = {STEALTH_PROFILE_GUID.lower(), WSL_GENERIC_PROFILE_GUID.lower()}
+        plist[:] = [
+            p for p in plist
+            if not (isinstance(p, dict) and str(p.get("guid", "")).strip().lower() in drop_guids)
+        ]
+        if len(plist) != before_len:
             changed = True
 
-    WT_BG_STATE_FILE.unlink(missing_ok=True)
+        # Restore every tracked target (per-profile AND delegated defaults + shields)
+        state = _load_wt_bg_state()
+        tracked_targets = state.get("targets", {})
+        if tracked_targets:
+            before_dump = json.dumps(current, sort_keys=True)
+            for tkey, entry in list(tracked_targets.items()):
+                _restore_target_entry(current, tkey, entry, {})
+            if json.dumps(current, sort_keys=True) != before_dump:
+                changed = True
 
-    if changed:
-        tmp_path = settings_path.with_name("settings.json.hyperion.tmp")
-        with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(current, f, indent=4)
-            f.write("\n")
-        os.replace(tmp_path, settings_path)
-    return changed
+        # Sweep any remaining stray Hyperion entries from defaults and all profiles
+        defaults = profiles.get("defaults")
+        if isinstance(defaults, dict):
+            if "hyperion" in str(defaults.get("backgroundImage", "")).lower():
+                for k in ("backgroundImage", "backgroundImageOpacity", "backgroundImageAlignment", "backgroundImageStretchMode"):
+                    if k in defaults:
+                        defaults.pop(k, None)
+                        changed = True
+            if defaults.get("colorScheme") == "Hyperion Carbon":
+                defaults.pop("colorScheme", None)
+                changed = True
+
+        for prof in plist:
+            if not isinstance(prof, dict):
+                continue
+            bg_val = str(prof.get("backgroundImage", "")).lower()
+            if "hyperion" in bg_val:
+                for k in ("backgroundImage", "backgroundImageOpacity", "backgroundImageAlignment", "backgroundImageStretchMode"):
+                    if k in prof:
+                        prof.pop(k, None)
+                        changed = True
+            if prof.get("colorScheme") == "Hyperion Carbon":
+                prof.pop("colorScheme", None)
+                changed = True
+
+        WT_BG_STATE_FILE.unlink(missing_ok=True)
+
+        if changed:
+            _write_wt_settings_atomic(settings_path, current)
+        return changed
 
 
 def _strip_ps_handoff_file(profile_path):
@@ -2312,11 +2508,7 @@ def cmd_repair(args):
                     isinstance(p, dict) and str(p.get("guid", "")).strip().lower() in {STEALTH_PROFILE_GUID.lower(), WSL_GENERIC_PROFILE_GUID.lower()}
                     for p in plist
                 )
-                has_per_prof_bg = any(
-                    isinstance(p, dict) and "hyperion" in str(p.get("backgroundImage", "")).lower()
-                    for p in plist
-                )
-                # Refresh cached Windows paths for <15ms session-scoped BG toggle
+                # Refresh cached Windows paths for <15ms per-profile session BG toggle
                 if not check_only and wp:
                     CONF_DIR.mkdir(parents=True, exist_ok=True)
                     data = dict(wp)
@@ -2329,19 +2521,78 @@ def cmd_repair(args):
                 missing_scheme = not any(isinstance(s, dict) and s.get("name") == "Hyperion Carbon" for s in schemes)
                 if missing_scheme and not check_only:
                     cur_wt.setdefault("schemes", []).append(dict(HYPERION_CARBON_SCHEME))
-                    tmp_p = wt_s.with_name("settings.json.hyperion.tmp")
-                    with open(tmp_p, "w", encoding="utf-8", newline="\n") as f:
-                        json.dump(cur_wt, f, indent=4)
-                        f.write("\n")
-                    os.replace(tmp_p, wt_s)
+                    _write_wt_settings_atomic(wt_s, cur_wt)
                     repairs.append("Registered Hyperion Carbon color scheme in Windows Terminal")
-                # If NOT inside an active Hyperion session, sweep any orphaned session BG or legacy profiles
-                in_live = bool(os.environ.get("TMUX") or os.environ.get("HYPERION_AUTH_SESSION") == "1")
-                leaked_def = (not in_live) and ("hyperion" in str(defaults.get("backgroundImage", "")).lower())
-                if has_legacy_prof or has_per_prof_bg or leaked_def or (full_mode and not in_live):
+                # Migrate any legacy `defaults`-scoped live session onto its exact WT_PROFILE_ID (stops PowerShell/CMD leak live)
+                cur_sid = os.environ.get("HYPERION_SESSION_ID", "").strip()
+                cur_wt_guid = _normalize_wt_guid(os.environ.get("WT_PROFILE_ID", ""))
+                bg_state = _load_wt_bg_state()
+                live_targets = {
+                    tk: _prune_live_wt_sessions(tv.get("sessions", {}))
+                    for tk, tv in bg_state.get("targets", {}).items()
+                }
+                live_targets = {tk: s for tk, s in live_targets.items() if s}
+                if (
+                    not check_only
+                    and cur_sid
+                    and cur_wt_guid
+                    and cur_sid in live_targets.get("defaults", {})
+                    and _find_profile_by_guid(plist, cur_wt_guid) is not None
+                ):
+                    orig_pid = live_targets["defaults"][cur_sid]
+                    cmd_wt_bg(["off", cur_sid])
+                    cmd_wt_bg(["on", cur_sid, str(orig_pid), cur_wt_guid])
+                    cur_wt = json.loads(strip_jsonc(wt_s.read_text(encoding="utf-8-sig")))
+                    plist = cur_wt.get("profiles", {}).get("list", [])
+                    defaults = cur_wt.get("profiles", {}).get("defaults", {})
+                    bg_state = _load_wt_bg_state()
+                    live_targets = {
+                        tk: _prune_live_wt_sessions(tv.get("sessions", {}))
+                        for tk, tv in bg_state.get("targets", {}).items()
+                        if _prune_live_wt_sessions(tv.get("sessions", {}))
+                    }
+                    repairs.append("Migrated active Hyperion session background to isolated WT profile (PowerShell/CMD clean)")
+
+                in_live = bool(live_targets or os.environ.get("TMUX") or os.environ.get("HYPERION_AUTH_SESSION") == "1")
+                leaked_def = ("defaults" not in live_targets) and ("hyperion" in str(defaults.get("backgroundImage", "")).lower())
+                has_stale_per_prof_bg = any(
+                    isinstance(p, dict)
+                    and "hyperion" in str(p.get("backgroundImage", "")).lower()
+                    and f"profile:{_normalize_wt_guid(p.get('guid', ''))}" not in live_targets
+                    for p in plist
+                )
+                if not in_live and (has_legacy_prof or has_stale_per_prof_bg or leaked_def or full_mode):
                     if not check_only:
                         strip_wt_background(wt_s, backup_dir)
                     repairs.append("Cleaned stale/orphaned Hyperion wallpaper entries from Windows Terminal")
+                elif in_live and (has_legacy_prof or has_stale_per_prof_bg or leaked_def):
+                    if not check_only:
+                        with _wt_bg_lock():
+                            cur_wt2 = json.loads(strip_jsonc(wt_s.read_text(encoding="utf-8-sig")))
+                            _backup_wt_settings(wt_s, backup_dir)
+                            p2 = cur_wt2.get("profiles", {})
+                            pl2 = p2.get("list", []) if isinstance(p2, dict) else []
+                            d2 = p2.get("defaults", {}) if isinstance(p2, dict) else {}
+                            drop_g = {STEALTH_PROFILE_GUID.lower(), WSL_GENERIC_PROFILE_GUID.lower()}
+                            pl2[:] = [p for p in pl2 if not (isinstance(p, dict) and str(p.get("guid", "")).strip().lower() in drop_g)]
+                            if "defaults" not in live_targets and isinstance(d2, dict):
+                                if "hyperion" in str(d2.get("backgroundImage", "")).lower():
+                                    for k in ("backgroundImage", "backgroundImageOpacity", "backgroundImageAlignment", "backgroundImageStretchMode"):
+                                        d2.pop(k, None)
+                                if d2.get("colorScheme") == "Hyperion Carbon":
+                                    d2.pop("colorScheme", None)
+                            for p in pl2:
+                                if not isinstance(p, dict):
+                                    continue
+                                if f"profile:{_normalize_wt_guid(p.get('guid', ''))}" in live_targets:
+                                    continue
+                                if "hyperion" in str(p.get("backgroundImage", "")).lower():
+                                    for k in ("backgroundImage", "backgroundImageOpacity", "backgroundImageAlignment", "backgroundImageStretchMode"):
+                                        p.pop(k, None)
+                                if p.get("colorScheme") == "Hyperion Carbon":
+                                    p.pop("colorScheme", None)
+                            _write_wt_settings_atomic(wt_s, cur_wt2)
+                    repairs.append("Cleaned leaked Hyperion wallpaper from non-active WT profiles while preserving live session")
             except Exception as exc:
                 warnings.append(f"Could not inspect Windows Terminal settings.json ({exc})")
     else:
